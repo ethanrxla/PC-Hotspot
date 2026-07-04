@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% block title %}Devices — Lab Network{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-center mb-4">
+  <h4 class="mb-0 fw-bold">Connected Devices</h4>
+  <span class="ms-3 badge rounded-pill" style="background:rgba(88,166,255,.15);color:var(--accent)">
+    {{ devices | length }} online
+  </span>
+  <button class="btn btn-sm btn-outline-secondary ms-auto" onclick="location.reload()">
+    <i class="bi bi-arrow-clockwise"></i> Refresh
+  </button>
+</div>
+
+{% if devices %}
+<div class="row g-3">
+  {% for d in devices %}
+  <div class="col-12">
+    <div class="card">
+      <div class="card-body py-3">
+        <div class="row align-items-center g-3">
+
+          <!-- Identity -->
+          <div class="col-md-3">
+            <div class="d-flex align-items-center gap-2">
+              <div>
+                <div class="fw-semibold">
+                  {{ d.alias if d.alias else (d.hostname if d.hostname else d.mac) }}
+                </div>
+                <div class="text-muted small"><code>{{ d.mac }}</code></div>
+                {% if d.hostname and d.alias %}
+                <div class="text-muted small">{{ d.hostname }}</div>
+                {% endif %}
+              </div>
+            </div>
+          </div>
+
+          <!-- Network -->
+          <div class="col-md-2">
+            <div class="label text-muted small">IP Address</div>
+            <div class="fw-semibold">{{ d.ip }}</div>
+            <div class="text-muted small">
+              {% set sig = d.get('signal', -100) %}
+              <span class="text-{{ 'success' if sig > -65 else ('warning' if sig > -80 else 'danger') }}">
+                {{ sig }} dBm
+              </span>
+              · {{ d.get('conn_secs', 0) | fmt_dur }}
+            </div>
+          </div>
+
+          <!-- Traffic -->
+          <div class="col-md-2">
+            <div class="label text-muted small">Traffic</div>
+            <div class="small">
+              <span style="color:#3fb950"><i class="bi bi-arrow-down"></i> {{ d.get('rx_bytes',0) | fmt_bytes }}</span><br>
+              <span style="color:#58a6ff"><i class="bi bi-arrow-up"></i> {{ d.get('tx_bytes',0) | fmt_bytes }}</span>
+            </div>
+          </div>
+
+          <!-- Routing badge -->
+          <div class="col-md-2">
+            <div class="label text-muted small">Routing</div>
+            <span class="badge-route badge-{{ d.routing }}">
+              {% if d.routing == 'portal' %}<i class="bi bi-ui-checks"></i> Portal
+              {% elif d.routing == 'tor' %}<i class="bi bi-shield-lock"></i> Tor
+              {% elif d.routing == 'vpn' %}<i class="bi bi-shield-check"></i> VPN
+              {% else %}<i class="bi bi-globe"></i> Normal
+              {% endif %}
+            </span>
+          </div>
+
+          <!-- Edit form -->
+          <div class="col-md-3">
+            <form method="POST" action="/devices/{{ d.mac }}/update" class="d-flex gap-2 align-items-end">
+              <div class="flex-grow-1">
+                <label class="form-label">Alias</label>
+                <input type="text" name="alias" class="form-control form-control-sm"
+                  value="{{ d.alias }}" placeholder="e.g. my-phone">
+              </div>
+              <div>
+                <label class="form-label">Route via</label>
+                <select name="routing" class="form-select form-select-sm">
+                  <option value="portal"  {{ 'selected' if d.routing=='portal'  }}>Portal</option>
+                  <option value="normal"  {{ 'selected' if d.routing=='normal'  }}>Normal</option>
+                  <option value="tor"     {{ 'selected' if d.routing=='tor'     }}>Tor</option>
+                  <option value="vpn"     {{ 'selected' if d.routing=='vpn'     }}>VPN</option>
+                </select>
+              </div>
+              <button type="submit" class="btn btn-sm btn-primary">
+                <i class="bi bi-check-lg"></i>
+              </button>
+            </form>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+
+{% else %}
+<div class="card">
+  <div class="card-body text-center py-5">
+    <i class="bi bi-wifi-off text-muted" style="font-size:3rem"></i>
+    <p class="text-muted mt-3 mb-0">No devices currently connected to lab-net.</p>
+  </div>
+</div>
+{% endif %}
+
+<!-- Routing info panel -->
+<div class="card mt-4">
+  <div class="card-header"><i class="bi bi-info-circle text-muted me-2"></i>Routing Modes</div>
+  <div class="card-body">
+    <div class="row g-3">
+      <div class="col-md-4">
+        <div class="d-flex gap-2">
+          <span class="badge-route badge-portal mt-1" style="white-space:nowrap">Portal</span>
+          <div><small class="text-muted">Redirect HTTP to the route chooser so the device can pick Direct, VPN, or Tor.</small></div>
+        </div>
+      </div>
+      <div class="col-md-4">
+        <div class="d-flex gap-2">
+          <span class="badge-route badge-normal mt-1" style="white-space:nowrap">Normal</span>
+          <div><small class="text-muted">Direct NAT through your ethernet uplink. Full speed, no anonymization.</small></div>
+        </div>
+      </div>
+      <div class="col-md-4">
+        <div class="d-flex gap-2">
+          <span class="badge-route badge-tor mt-1" style="white-space:nowrap">Tor</span>
+          <div><small class="text-muted">All TCP traffic routed through Tor via transparent proxy (redsocks). Requires: <code>sudo apt install tor redsocks</code></small></div>
+        </div>
+      </div>
+      <div class="col-md-4">
+        <div class="d-flex gap-2">
+          <span class="badge-route badge-vpn mt-1" style="white-space:nowrap">VPN</span>
+          <div><small class="text-muted">Route through WireGuard tunnel. Requires: <code>sudo apt install wireguard</code> + peer config.</small></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

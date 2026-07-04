@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Settings — Lab Network{% endblock %}
+
+{% block content %}
+<div class="mb-4">
+  <h4 class="fw-bold mb-0">Settings</h4>
+  <p class="text-muted small mt-1">Global network behaviour for new devices.</p>
+</div>
+
+<div class="row g-4">
+  <div class="col-md-6">
+    <div class="card">
+      <div class="card-header"><i class="bi bi-shield-check me-2 text-muted"></i>New Device Routing</div>
+      <div class="card-body">
+        <form method="POST" action="/settings">
+          <p class="text-muted small mb-3">When a device joins <strong>lab-net</strong> for the first time, automatically:</p>
+
+          {% for value, icon, label, desc in [
+            ('portal', '📋', 'Show captive portal', 'Device sees a choice page to pick Normal / VPN / Tor before getting internet.'),
+            ('vpn',    '🛡️', 'Auto-assign VPN',    'All new devices are immediately routed through ProtonVPN.'),
+            ('tor',    '🧅', 'Auto-assign Tor',    'All new devices are immediately routed through Tor.'),
+            ('normal', '🌐', 'Direct (no routing)', 'New devices get plain internet access. No VPN or Tor.'),
+          ] %}
+          <label class="d-flex gap-3 align-items-start p-3 mb-2 rounded" style="background:#0d1117;border:1px solid {{ '#58a6ff' if default_routing==value else '#30363d' }};cursor:pointer;transition:border-color .15s">
+            <input type="radio" name="default_routing" value="{{ value }}" {{ 'checked' if default_routing==value }} class="mt-1">
+            <div>
+              <div class="fw-semibold">{{ icon }} {{ label }}</div>
+              <div class="text-muted small">{{ desc }}</div>
+            </div>
+          </label>
+          {% endfor %}
+
+          <button type="submit" class="btn btn-primary mt-3 px-4">
+            <i class="bi bi-check-lg me-1"></i> Save
+          </button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-md-6">
+    <div class="card mb-3">
+      <div class="card-header"><i class="bi bi-info-circle me-2 text-muted"></i>Captive Portal</div>
+      <div class="card-body">
+        <p class="text-muted small mb-2">When "Show captive portal" is active, new devices are redirected to a branded choice screen at:</p>
+        <code>http://10.42.0.1:9090/portal</code>
+        <hr style="border-color:#30363d;margin:1rem 0">
+        <p class="text-muted small mb-0">Supports iOS, Android, Windows auto-detection. After choosing, the redirect is removed and the device gets internet.</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><i class="bi bi-terminal me-2 text-muted"></i>Test Portal</div>
+      <div class="card-body">
+        <p class="text-muted small mb-3">Preview the portal page as a connected device would see it:</p>
+        <a href="/portal?preview=1" target="_blank" class="btn btn-outline-secondary w-100">
+          <i class="bi bi-box-arrow-up-right me-2"></i>Open Portal Preview
+        </a>
+      </div>
+    </div>
+
+    <div class="card mt-3">
+      <div class="card-header"><i class="bi bi-shield-lock me-2 text-muted"></i>Tor Status</div>
+      <div class="card-body">
+        <button type="button" class="btn btn-outline-secondary w-100 text-start" onclick="checkTor(this)">
+          <i class="bi bi-arrow-clockwise me-2"></i>Check gateway Tor
+        </button>
+        <pre class="mt-3 mb-0 small text-muted" id="torResult" style="white-space:pre-wrap"></pre>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function checkTor(btn) {
+  btn.disabled = true;
+  const out = document.getElementById('torResult');
+  out.textContent = 'Checking...';
+  try {
+    const res = await fetch('/api/route/tor-check');
+    const data = await res.json();
+    out.textContent = (data.ok ? 'Tor OK\n' : 'Tor failed\n') + data.output;
+  } catch (e) {
+    out.textContent = 'Tor check failed: ' + e;
+  }
+  btn.disabled = false;
+}
+</script>
+{% endblock %}

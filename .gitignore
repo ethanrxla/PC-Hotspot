@@ -1,3 +1,15 @@
+# ── Secrets — never commit ──────────────────────────────────────────────────
+.env
+keys/
+wg0.conf
+
+# ── Runtime state ───────────────────────────────────────────────────────────
+lab.db
+*.log
+
+# ── Claude Code local settings ──────────────────────────────────────────────
+.claude/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

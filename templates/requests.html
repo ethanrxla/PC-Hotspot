@@ -1,0 +1,455 @@
+{% extends "base.html" %}
+{% block title %}Requests — Lab Network{% endblock %}
+
+{% block content %}
+<!-- Header -->
+<div class="d-flex align-items-center mb-3 flex-wrap gap-2">
+  <div>
+    <h4 class="fw-bold mb-0">Network Requests</h4>
+    <small class="text-muted">DNS queries and HTTP/HTTPS connections from lab clients</small>
+  </div>
+  <div class="ms-auto d-flex align-items-center gap-2 flex-wrap">
+    <span class="dot dot-green" id="liveDot"></span>
+    <span class="small text-muted" id="liveStatus">connecting...</span>
+    <button class="btn btn-sm btn-outline-secondary" id="btnPause">⏸ Pause</button>
+    <button class="btn btn-sm btn-outline-secondary" id="btnClear">Clear</button>
+    <button class="btn btn-sm" id="btnAnalyze" style="background:rgba(204,120,92,.15);border:1px solid rgba(204,120,92,.4);color:#cc785c">
+      🤖 Analyze with Claude
+    </button>
+  </div>
+</div>
+
+<!-- Stat tiles -->
+<div class="row g-3 mb-3">
+  <div class="col-6 col-md-3">
+    <div class="stat-tile">
+      <div class="label">Total Events</div>
+      <div class="value" id="statTotal">—</div>
+    </div>
+  </div>
+  <div class="col-6 col-md-3">
+    <div class="stat-tile">
+      <div class="label">DNS Queries</div>
+      <div class="value" id="statDns" style="color:#e3b341">—</div>
+    </div>
+  </div>
+  <div class="col-6 col-md-3">
+    <div class="stat-tile">
+      <div class="label">HTTPS</div>
+      <div class="value" id="statHttps" style="color:#58a6ff">—</div>
+    </div>
+  </div>
+  <div class="col-6 col-md-3">
+    <div class="stat-tile">
+      <div class="label">HTTP</div>
+      <div class="value" id="statHttp" style="color:#3fb950">—</div>
+    </div>
+  </div>
+</div>
+
+<!-- Filters -->
+<div class="d-flex align-items-center gap-2 mb-3 flex-wrap">
+  <div class="d-flex gap-1" id="typeFilters">
+    <button class="filter-pill active" data-type="all">All</button>
+    <button class="filter-pill" data-type="dns"   style="--pc:#e3b341">DNS</button>
+    <button class="filter-pill" data-type="https" style="--pc:#58a6ff">HTTPS</button>
+    <button class="filter-pill" data-type="http"  style="--pc:#3fb950">HTTP</button>
+  </div>
+  <select class="form-select form-select-sm" id="clientFilter" style="max-width:200px">
+    <option value="">All Clients</option>
+  </select>
+  <input type="text" class="form-control form-control-sm" id="searchFilter"
+         placeholder="Filter domain or IP…" style="max-width:220px">
+  <span class="ms-auto small text-muted" id="filteredCount"></span>
+</div>
+
+<!-- Main table -->
+<div class="card">
+  <div class="card-body p-0">
+    <div id="tableWrap" style="max-height:480px;overflow-y:auto">
+      <table class="table mb-0" style="table-layout:fixed">
+        <colgroup>
+          <col style="width:80px">
+          <col style="width:64px">
+          <col style="width:160px">
+          <col>
+          <col style="width:100px">
+          <col style="width:56px">
+        </colgroup>
+        <thead style="position:sticky;top:0;background:var(--surface);z-index:1">
+          <tr>
+            <th>Time</th>
+            <th>Type</th>
+            <th>Client</th>
+            <th>Target / Domain</th>
+            <th>Detail</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="eventsBody">
+          <tr><td colspan="6" class="text-center text-muted py-5">Loading…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Claude analysis panel (hidden until activated) -->
+<div id="analyzePanel" class="card mt-3" style="display:none">
+  <div class="card-header d-flex align-items-center gap-2">
+    <i class="bi bi-robot text-muted"></i>
+    <span>Claude Traffic Analysis</span>
+    <button class="btn btn-sm btn-outline-secondary ms-auto" onclick="closeAnalyze()">✕ Close</button>
+  </div>
+  <div class="card-body" id="analyzeContent">
+    <div class="text-center text-muted py-3">
+      <div class="spinner-border spinner-border-sm me-2" role="status"></div>Analyzing…
+    </div>
+  </div>
+</div>
+
+<div class="mt-3" style="font-size:.82rem;color:var(--muted)">
+  <i class="bi bi-shield-lock me-1"></i>
+  HTTPS content is end-to-end encrypted. This page shows DNS lookups and TCP connection targets.
+  Full URLs are only visible for unencrypted HTTP traffic.
+</div>
+
+<!-- Toast container -->
+<div id="toastZone" style="position:fixed;bottom:1.2rem;right:1.2rem;z-index:9999;display:flex;flex-direction:column;gap:.5rem"></div>
+{% endblock %}
+
+{% block scripts %}
+<style>
+.filter-pill {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  padding: .25rem .65rem;
+  border-radius: 20px;
+  font-size: .78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all .15s;
+}
+.filter-pill:hover { border-color: var(--muted); color: var(--text); }
+.filter-pill.active {
+  background: rgba(88,166,255,.12);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.filter-pill[style*='--pc'] { }
+.filter-pill[data-type="dns"].active   { background:rgba(227,179,65,.12);border-color:#e3b341;color:#e3b341; }
+.filter-pill[data-type="https"].active { background:rgba(88,166,255,.12);border-color:#58a6ff;color:#58a6ff; }
+.filter-pill[data-type="http"].active  { background:rgba(63,185,80,.12);border-color:#3fb950;color:#3fb950; }
+.req-badge {
+  display:inline-block;padding:.15rem .45rem;border-radius:4px;
+  font-size:.72rem;font-weight:700;letter-spacing:.03em;
+}
+.act-btn {
+  background:none;border:none;padding:2px 4px;cursor:pointer;
+  color:var(--muted);border-radius:4px;font-size:.85rem;line-height:1;
+}
+.act-btn:hover { color:var(--danger);background:rgba(248,81,73,.12); }
+.act-btn.unblock:hover { color:#3fb950;background:rgba(63,185,80,.12); }
+.analysis { color:var(--text);font-size:.9rem;line-height:1.6;word-break:break-word; }
+.analysis h2 { font-size:1.15rem;margin:.9em 0 .4em;color:#fff;font-weight:700; }
+.analysis h3 { font-size:1.02rem;margin:.8em 0 .35em;color:#fff;font-weight:600; }
+.analysis h4 { font-size:.92rem;margin:.7em 0 .3em;color:var(--text);font-weight:600; }
+.analysis p { margin:.45em 0; }
+.analysis ul { margin:.3em 0 .5em 1.3em;padding:0; }
+.analysis li { margin:.18em 0; }
+.analysis strong { color:#fff;font-weight:600; }
+.analysis code { background:rgba(255,255,255,.09);padding:.05em .35em;border-radius:4px;font-size:.85em; }
+.analysis hr { border:0;border-top:1px solid var(--border);margin:.8em 0; }
+</style>
+<script>
+const allRows   = [];
+const seen      = new Set();
+const blocked   = new Set();
+let paused      = false;
+let typeFilter  = 'all';
+let clientSel   = '';
+let searchQ     = '';
+let ipHosts     = {};
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+
+function badge(type) {
+  const map = {
+    dns:   ['#e3b341', 'DNS'],
+    https: ['#58a6ff', 'HTTPS'],
+    http:  ['#3fb950', 'HTTP'],
+  };
+  const [c, l] = map[type] || ['#8b949e', (type||'?').toUpperCase()];
+  return `<span class="req-badge" style="color:${c};border:1px solid ${c}22;background:${c}16">${l}</span>`;
+}
+
+function fmtTime(ts) {
+  if (!ts) return '—';
+  // tcpdump ts is a float string like "1234567890.123456"
+  const n = parseFloat(ts);
+  const d = isNaN(n) ? new Date(ts) : new Date(n * 1000);
+  if (isNaN(d)) return String(ts).slice(0, 12);
+  return d.toLocaleTimeString('en-US', { hour12: false, hour:'2-digit', minute:'2-digit', second:'2-digit' });
+}
+
+function clientCell(ip, hostname) {
+  const name = hostname || ipHosts[ip] || '';
+  if (name && name !== ip && name !== '*') {
+    return `<span title="${ip}" style="font-size:.82rem"><code style="font-size:.8rem">${name}</code><br>
+      <span class="text-muted" style="font-size:.72rem">${ip}</span></span>`;
+  }
+  return `<code style="font-size:.8rem">${ip}</code>`;
+}
+
+function targetCell(ev) {
+  if (ev.type === 'dns') {
+    const domain = ev.detail || ev.dst;
+    return `<code style="font-size:.8rem;word-break:break-all">${domain}</code>
+      <small class="text-muted d-block" style="font-size:.7rem">via ${ev.dst}</small>`;
+  }
+  // HTTPS: if we parsed a TLS SNI domain, show it with the IP underneath.
+  const hasDomain = ev.detail && !/^tcp\//.test(ev.detail);
+  if (hasDomain) {
+    return `<code style="font-size:.8rem;word-break:break-all">${ev.detail}</code>
+      <small class="text-muted d-block" style="font-size:.7rem">via ${ev.dst}</small>`;
+  }
+  return `<code style="font-size:.8rem;word-break:break-all">${ev.dst}</code>`;
+}
+
+function actionCell(ev) {
+  // Only offer block/unblock for routable destinations (HTTPS/HTTP)
+  if (ev.type === 'dns') return '';
+  const ip = ev.dst;
+  if (blocked.has(ip)) {
+    return `<button class="act-btn unblock" title="Unblock ${ip}" onclick="doUnblock('${ip}')">
+      <i class="bi bi-check-circle"></i></button>`;
+  }
+  return `<button class="act-btn" title="Block ${ip}" onclick="doBlock('${ip}')">
+    <i class="bi bi-slash-circle"></i></button>`;
+}
+
+// ── filter & render ──────────────────────────────────────────────────────────
+
+function visible() {
+  return allRows.filter(ev => {
+    if (typeFilter !== 'all' && ev.type !== typeFilter) return false;
+    if (clientSel && ev.src !== clientSel) return false;
+    if (searchQ) {
+      const q = searchQ;
+      const target = ev.type === 'dns' ? (ev.detail || '') : ev.dst;
+      if (!target.includes(q) && !ev.src.includes(q) &&
+          !(ev.hostname||'').toLowerCase().includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function render() {
+  const rows = visible();
+  const body = document.getElementById('eventsBody');
+
+  const shown = rows.length < allRows.length
+    ? `${rows.length} of ${allRows.length}`
+    : `${allRows.length}`;
+  document.getElementById('filteredCount').textContent =
+    rows.length < allRows.length ? `${rows.length} of ${allRows.length} shown` : '';
+
+  if (rows.length === 0) {
+    body.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-5">No matching events</td></tr>';
+    return;
+  }
+
+  body.innerHTML = rows.slice(0, 250).map(ev => `
+    <tr>
+      <td style="font-size:.75rem;color:var(--muted);white-space:nowrap">${fmtTime(ev.ts)}</td>
+      <td>${badge(ev.type)}</td>
+      <td style="overflow:hidden">${clientCell(ev.src, ev.hostname)}</td>
+      <td style="overflow:hidden">${targetCell(ev)}</td>
+      <td style="font-size:.75rem;color:var(--muted);overflow:hidden">${ev.detail || ''}</td>
+      <td>${actionCell(ev)}</td>
+    </tr>
+  `).join('');
+}
+
+function updateStats() {
+  document.getElementById('statTotal').textContent  = allRows.length;
+  document.getElementById('statDns').textContent    = allRows.filter(e => e.type==='dns').length;
+  document.getElementById('statHttps').textContent  = allRows.filter(e => e.type==='https').length;
+  document.getElementById('statHttp').textContent   = allRows.filter(e => e.type==='http').length;
+}
+
+function updateClients() {
+  const sel = document.getElementById('clientFilter');
+  const cur = sel.value;
+  const map = new Map();
+  for (const ev of allRows) {
+    if (!map.has(ev.src)) map.set(ev.src, ev.hostname || ipHosts[ev.src] || '');
+  }
+  sel.innerHTML = '<option value="">All Clients</option>' +
+    [...map.entries()].map(([ip, name]) => {
+      const label = (name && name !== '*') ? `${name} (${ip})` : ip;
+      return `<option value="${ip}"${ip===cur?' selected':''}>${label}</option>`;
+    }).join('');
+}
+
+// ── polling ──────────────────────────────────────────────────────────────────
+
+async function poll() {
+  try {
+    const res = await fetch('/api/requests');
+    const data = await res.json();
+    if (data.ip_hosts) ipHosts = data.ip_hosts;
+
+    let changed = false;
+    for (const ev of (data.events || [])) {
+      const key = `${ev.ts}|${ev.type}|${ev.src}|${ev.dst}|${ev.detail}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        if (!paused) { allRows.unshift(ev); changed = true; }
+      }
+    }
+    allRows.splice(600);
+
+    if (changed) { updateStats(); updateClients(); render(); }
+
+    document.getElementById('liveStatus').textContent = paused ? 'paused' : 'live';
+    document.getElementById('liveDot').className = 'dot ' + (paused ? 'dot-yellow' : 'dot-green');
+  } catch {
+    document.getElementById('liveStatus').textContent = 'error';
+    document.getElementById('liveDot').className = 'dot dot-red';
+  }
+}
+
+// ── block / unblock ──────────────────────────────────────────────────────────
+
+async function doBlock(ip) {
+  if (!confirm(`Block all traffic to ${ip}?\n\nThis adds an iptables DROP rule and can be undone.`)) return;
+  try {
+    const r = await fetch('/api/block', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({target: ip}),
+    });
+    const d = await r.json();
+    if (d.ok) { blocked.add(ip); toast(`Blocked ${ip}`, 'ok'); render(); }
+    else toast(`Block failed: ${d.error}`, 'err');
+  } catch (e) { toast('Request failed', 'err'); }
+}
+
+async function doUnblock(ip) {
+  try {
+    const r = await fetch('/api/unblock', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({target: ip}),
+    });
+    const d = await r.json();
+    if (d.ok) { blocked.delete(ip); toast(`Unblocked ${ip}`, 'ok'); render(); }
+    else toast(`Unblock failed: ${d.error}`, 'err');
+  } catch (e) { toast('Request failed', 'err'); }
+}
+
+// ── analyze ──────────────────────────────────────────────────────────────────
+
+function closeAnalyze() {
+  document.getElementById('analyzePanel').style.display = 'none';
+}
+
+document.getElementById('btnAnalyze').addEventListener('click', async () => {
+  const panel   = document.getElementById('analyzePanel');
+  const content = document.getElementById('analyzeContent');
+  panel.style.display = '';
+  content.innerHTML = '<div class="text-center text-muted py-3"><div class="spinner-border spinner-border-sm me-2"></div>Analyzing with Claude…</div>';
+  panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+  try {
+    const res  = await fetch('/api/requests/analyze', { method: 'POST' });
+    const data = await res.json();
+    if (data.ok) {
+      content.innerHTML = `<div class="analysis">${renderMarkdown(data.analysis)}</div>`;
+    } else {
+      content.innerHTML = `<div style="color:var(--danger)"><i class="bi bi-exclamation-triangle me-1"></i>${escHtml(data.error)}</div>`;
+    }
+  } catch (e) {
+    content.innerHTML = `<div style="color:var(--danger)">Request failed: ${escHtml(String(e))}</div>`;
+  }
+});
+
+function escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+// Minimal, safe markdown → HTML (headers, rules, bullets, bold, code, ⚠️).
+function renderMarkdown(md) {
+  const inline = s => escHtml(s)
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/⚠️/g, '<span style="color:#e3b341">⚠️</span>');
+  let html = '', inList = false;
+  const closeList = () => { if (inList) { html += '</ul>'; inList = false; } };
+  for (const raw of String(md).split('\n')) {
+    const line = raw.replace(/\s+$/, '');
+    let m;
+    if (/^\s*---+\s*$/.test(line))          { closeList(); html += '<hr>'; }
+    else if (m = line.match(/^###\s+(.*)/)) { closeList(); html += `<h4>${inline(m[1])}</h4>`; }
+    else if (m = line.match(/^##\s+(.*)/))  { closeList(); html += `<h3>${inline(m[1])}</h3>`; }
+    else if (m = line.match(/^#\s+(.*)/))   { closeList(); html += `<h2>${inline(m[1])}</h2>`; }
+    else if (m = line.match(/^\s*[-*]\s+(.*)/)) {
+      if (!inList) { html += '<ul>'; inList = true; }
+      html += `<li>${inline(m[1])}</li>`;
+    }
+    else if (line.trim() === '')            { closeList(); }
+    else                                    { closeList(); html += `<p>${inline(line)}</p>`; }
+  }
+  closeList();
+  return html;
+}
+
+// ── controls ─────────────────────────────────────────────────────────────────
+
+document.getElementById('btnPause').addEventListener('click', () => {
+  paused = !paused;
+  document.getElementById('btnPause').innerHTML = paused ? '▶ Resume' : '⏸ Pause';
+});
+
+document.getElementById('btnClear').addEventListener('click', () => {
+  allRows.length = 0; seen.clear();
+  updateStats(); updateClients(); render();
+});
+
+document.getElementById('typeFilters').addEventListener('click', e => {
+  const btn = e.target.closest('[data-type]');
+  if (!btn) return;
+  typeFilter = btn.dataset.type;
+  document.querySelectorAll('#typeFilters .filter-pill').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  render();
+});
+
+document.getElementById('clientFilter').addEventListener('change', e => {
+  clientSel = e.target.value; render();
+});
+
+document.getElementById('searchFilter').addEventListener('input', e => {
+  searchQ = e.target.value.toLowerCase(); render();
+});
+
+// ── toast ─────────────────────────────────────────────────────────────────────
+
+function toast(msg, type) {
+  const el = document.createElement('div');
+  el.style.cssText = `padding:.45rem .9rem;border-radius:6px;font-size:.82rem;font-weight:600;
+    background:${type==='ok'?'rgba(46,160,67,.2)':'rgba(248,81,73,.2)'};
+    border:1px solid ${type==='ok'?'rgba(46,160,67,.4)':'rgba(248,81,73,.4)'};
+    color:${type==='ok'?'#3fb950':'#f85149'}`;
+  el.textContent = msg;
+  document.getElementById('toastZone').appendChild(el);
+  setTimeout(() => el.remove(), 3000);
+}
+
+// ── init ──────────────────────────────────────────────────────────────────────
+poll();
+setInterval(poll, 2500);
+</script>
+{% endblock %}

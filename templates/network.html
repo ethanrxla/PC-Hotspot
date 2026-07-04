@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+{% block title %}Network Settings — Lab Network{% endblock %}
+
+{% block content %}
+<div class="mb-4">
+  <h4 class="fw-bold mb-0">Network Settings</h4>
+  <p class="text-muted small mt-1">Changes update the active NetworkManager hotspot — clients will briefly disconnect.</p>
+</div>
+
+<div class="row g-4">
+  <!-- Main config form -->
+  <div class="col-md-7">
+    <div class="card">
+      <div class="card-header"><i class="bi bi-wifi me-2 text-muted"></i>Access Point Configuration</div>
+      <div class="card-body">
+        <form method="POST" action="/network">
+          <div class="mb-3">
+            <label class="form-label">Network Name (SSID)</label>
+            <input type="text" name="ssid" class="form-control"
+              value="{{ cfg.get('ssid','lab-net') }}" required maxlength="32">
+            <div class="form-text text-muted">Max 32 characters. Visible to nearby devices.</div>
+          </div>
+
+          <div class="mb-3">
+            <label class="form-label">Passphrase</label>
+            <div class="input-group">
+              <input type="password" name="passphrase" id="passInput" class="form-control"
+                value="{{ cfg.get('wpa_passphrase','') }}" minlength="8" required>
+              <button type="button" class="btn btn-outline-secondary" onclick="togglePass()">
+                <i class="bi bi-eye" id="eyeIcon"></i>
+              </button>
+            </div>
+            <div class="form-text text-muted">Minimum 8 characters.</div>
+          </div>
+
+          <div class="mb-3">
+            <label class="form-label">Channel</label>
+            <select name="channel" class="form-select">
+              <optgroup label="2.4 GHz">
+                {% for ch in [1,6,11] %}
+                <option value="{{ ch }}" {{ 'selected' if cfg.get('channel') == ch|string }}>
+                  Channel {{ ch }} (2.4 GHz)
+                </option>
+                {% endfor %}
+              </optgroup>
+            </select>
+          </div>
+
+          <div class="mb-4">
+            <label class="form-label">Security</label>
+            <input type="text" class="form-control" value="{{ cfg.get('wpa_key_mgmt','WPA-PSK SAE') }}" readonly>
+            <div class="form-text text-muted">NetworkManager hotspot security.</div>
+          </div>
+
+          <button type="submit" class="btn btn-primary px-4">
+            <i class="bi bi-check-lg me-1"></i> Apply & Restart Hotspot
+          </button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Current config read-only + quick actions -->
+  <div class="col-md-5">
+    <div class="card mb-3">
+      <div class="card-header d-flex align-items-center">
+        <span><i class="bi bi-info-circle me-2 text-muted"></i>Current Config</span>
+        <span class="ms-auto small text-muted" id="networkChecked">checking...</span>
+      </div>
+      <div class="card-body">
+        <table class="table table-sm mb-0">
+          <tbody id="networkConfigBody">
+            <tr>
+              <td class="text-muted" style="width:45%">status</td>
+              <td>
+                <span class="badge-route badge-{{ 'normal' if ap_up else 'tor' }}">
+                  {{ 'active' if ap_up else 'stopped' }}
+                </span>
+              </td>
+            </tr>
+            {% for k,v in cfg.items() if k not in ['wpa_passphrase'] %}
+            <tr>
+              <td class="text-muted" style="width:45%">{{ k }}</td>
+              <td><code style="font-size:.8rem">{{ v }}</code></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><i class="bi bi-terminal me-2 text-muted"></i>Quick Actions</div>
+      <div class="card-body d-flex flex-column gap-2">
+        <button class="btn btn-outline-secondary w-100 text-start" onclick="restartAP(this)">
+          <i class="bi bi-arrow-clockwise me-2"></i>Restart hotspot only
+        </button>
+        <a href="/traffic" class="btn btn-outline-secondary w-100 text-start">
+          <i class="bi bi-activity me-2"></i>View live traffic
+        </a>
+        <a href="/devices" class="btn btn-outline-secondary w-100 text-start">
+          <i class="bi bi-laptop me-2"></i>Manage devices
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function togglePass() {
+  const inp = document.getElementById('passInput');
+  const ico = document.getElementById('eyeIcon');
+  if (inp.type === 'password') {
+    inp.type = 'text';
+    ico.className = 'bi bi-eye-slash';
+  } else {
+    inp.type = 'password';
+    ico.className = 'bi bi-eye';
+  }
+}
+async function restartAP(btn) {
+  btn.disabled = true;
+  btn.innerHTML = '<i class="bi bi-arrow-clockwise"></i> Restarting…';
+  await fetch('/api/ap/restart', {method:'POST'});
+  setTimeout(refreshNetworkStatus, 1200);
+  setTimeout(() => { btn.disabled=false; btn.innerHTML='<i class="bi bi-arrow-clockwise me-2"></i>Restart hotspot only'; }, 3000);
+}
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+  }[ch]));
+}
+
+function renderNetworkStatus(data) {
+  const rows = [];
+  rows.push(`
+    <tr>
+      <td class="text-muted" style="width:45%">status</td>
+      <td><span class="badge-route badge-${data.ap_up ? 'normal' : 'tor'}">${data.ap_up ? 'active' : 'stopped'}</span></td>
+    </tr>
+  `);
+  rows.push(`
+    <tr>
+      <td class="text-muted" style="width:45%">connected_devices</td>
+      <td><code style="font-size:.8rem">${data.connected_devices}</code></td>
+    </tr>
+  `);
+  for (const [key, value] of Object.entries(data.cfg || {})) {
+    rows.push(`
+      <tr>
+        <td class="text-muted" style="width:45%">${escapeHtml(key)}</td>
+        <td><code style="font-size:.8rem">${escapeHtml(value)}</code></td>
+      </tr>
+    `);
+  }
+  document.getElementById('networkConfigBody').innerHTML = rows.join('');
+  document.getElementById('networkChecked').textContent = data.checked_at ? `checked ${data.checked_at}` : 'live';
+}
+
+async function refreshNetworkStatus() {
+  try {
+    const res = await fetch('/api/network/status');
+    renderNetworkStatus(await res.json());
+  } catch (e) {
+    document.getElementById('networkChecked').textContent = 'status unavailable';
+  }
+}
+
+refreshNetworkStatus();
+setInterval(refreshNetworkStatus, 5000);
+</script>
+{% endblock %}

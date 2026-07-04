@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Connected — lab-net</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0d1117; color: #e6edf3;
+      font-family: -apple-system, 'Segoe UI', system-ui, sans-serif;
+      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.5rem;
+    }
+    .card {
+      background: #161b22; border: 1px solid #30363d; border-radius: 16px;
+      padding: 2.5rem 1.5rem; width: 100%; max-width: 380px; text-align: center;
+    }
+    .icon { font-size: 3rem; margin-bottom: 1rem; }
+    h1 { font-size: 1.4rem; margin-bottom: .5rem; }
+    p  { color: #8b949e; font-size: .9rem; margin-bottom: 1.5rem; }
+    .badge {
+      display: inline-block; padding: .4rem 1rem; border-radius: 20px;
+      font-weight: 600; font-size: .9rem; margin-bottom: 1.5rem;
+    }
+    .badge-normal { background: rgba(46,160,67,.15); color: #3fb950; border: 1px solid rgba(46,160,67,.3); }
+    .badge-vpn    { background: rgba(14,165,233,.15); color: #38bdf8; border: 1px solid rgba(14,165,233,.3); }
+    .badge-tor    { background: rgba(147,51,234,.15); color: #c084fc; border: 1px solid rgba(147,51,234,.3); }
+    .hint { font-size: .78rem; color: #8b949e; margin-top: 1rem; }
+  </style>
+  <meta http-equiv="refresh" content="4;url=http://www.google.com">
+</head>
+<body>
+<div class="card">
+  {% if mode == 'vpn' %}
+    <div class="icon">🛡️</div>
+    <h1>Connected via VPN</h1>
+    <p>Your traffic is encrypted through ProtonVPN.</p>
+    <span class="badge badge-vpn">ProtonVPN Active</span>
+  {% elif mode == 'tor' %}
+    <div class="icon">🧅</div>
+    <h1>Connected via Tor</h1>
+    <p>Your traffic is anonymized through the Tor network.</p>
+    <span class="badge badge-tor">Tor Active</span>
+  {% else %}
+    <div class="icon">🌐</div>
+    <h1>Connected</h1>
+    <p>You're on a direct connection to the internet.</p>
+    <span class="badge badge-normal">Direct — No VPN</span>
+  {% endif %}
+  <p class="hint">Redirecting you to the internet in a moment…<br>You can change routing anytime via the Discord bot.</p>
+</div>
+</body>
+</html>

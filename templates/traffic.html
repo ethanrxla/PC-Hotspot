@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+{% block title %}Traffic — Lab Network{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-center mb-4">
+  <h4 class="fw-bold mb-0">Live Traffic</h4>
+  <span class="ms-3 small text-muted">Updates every 2 seconds</span>
+  <div class="ms-auto d-flex align-items-center gap-2">
+    <span class="dot dot-green" id="liveDot"></span>
+    <span class="small text-muted" id="liveStatus">connecting…</span>
+  </div>
+</div>
+
+<!-- Throughput graph -->
+<div class="card mb-4">
+  <div class="card-header d-flex align-items-center gap-3">
+    <span><i class="bi bi-graph-up me-2 text-muted"></i>Throughput (bytes/sec)</span>
+    <span class="ms-auto small">
+      <span style="color:#3fb950">━ RX (download)</span>
+      &nbsp;&nbsp;
+      <span style="color:#58a6ff">━ TX (upload)</span>
+    </span>
+  </div>
+  <div class="card-body">
+    <canvas id="trafficChart" height="80"></canvas>
+  </div>
+</div>
+
+<!-- Per-device live table -->
+<div class="card">
+  <div class="card-header"><i class="bi bi-laptop me-2 text-muted"></i>Per-Device Traffic</div>
+  <div class="card-body p-0">
+    <table class="table mb-0" id="deviceTable">
+      <thead><tr>
+        <th>Device</th>
+        <th>IP</th>
+        <th>Route</th>
+        <th>Total RX</th>
+        <th>Total TX</th>
+        <th>Signal</th>
+      </tr></thead>
+      <tbody id="deviceBody">
+        <tr><td colspan="6" class="text-center text-muted py-4">Loading...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- Totals row -->
+<div class="row g-3 mt-2">
+  <div class="col-md-6">
+    <div class="stat-tile">
+      <div class="label">Lab Interface RX Total</div>
+      <div class="value" style="color:#3fb950" id="totalRx">—</div>
+    </div>
+  </div>
+  <div class="col-md-6">
+    <div class="stat-tile">
+      <div class="label">Lab Interface TX Total</div>
+      <div class="value" style="color:#58a6ff" id="totalTx">—</div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+<script>
+const MAX_POINTS = 30;
+const labels = Array(MAX_POINTS).fill('');
+const rxData  = Array(MAX_POINTS).fill(0);
+const txData  = Array(MAX_POINTS).fill(0);
+
+const ctx = document.getElementById('trafficChart').getContext('2d');
+const chart = new Chart(ctx, {
+  type: 'line',
+  data: {
+    labels,
+    datasets: [
+      { label:'RX', data: rxData, borderColor:'#3fb950', backgroundColor:'rgba(63,185,80,.08)',
+        tension:.4, pointRadius:0, borderWidth:2, fill:true },
+      { label:'TX', data: txData, borderColor:'#58a6ff', backgroundColor:'rgba(88,166,255,.08)',
+        tension:.4, pointRadius:0, borderWidth:2, fill:true },
+    ]
+  },
+  options: {
+    responsive:true, animation:false,
+    plugins:{ legend:{ display:false }, tooltip:{ callbacks:{
+      label: ctx => `${ctx.dataset.label}: ${fmtRate(ctx.raw)}`
+    }}},
+    scales:{
+      x:{ display:false },
+      y:{ ticks:{ color:'#8b949e', callback: v => fmtRate(v) },
+          grid:{ color:'rgba(48,54,61,.6)' } }
+    }
+  }
+});
+
+function fmtRate(b) {
+  if (b < 1024)     return b.toFixed(0)+' B/s';
+  if (b < 1048576)  return (b/1024).toFixed(1)+' KB/s';
+  return (b/1048576).toFixed(2)+' MB/s';
+}
+
+function fmtBytes(b) {
+  if (b < 1024)        return b.toFixed(1)+' B';
+  if (b < 1048576)     return (b/1024).toFixed(1)+' KB';
+  if (b < 1073741824)  return (b/1048576).toFixed(1)+' MB';
+  return (b/1073741824).toFixed(2)+' GB';
+}
+
+function sigColor(s) {
+  if (s > -65) return '#3fb950';
+  if (s > -80) return '#e3b341';
+  return '#f85149';
+}
+
+async function poll() {
+  try {
+    const res  = await fetch('/api/traffic');
+    const data = await res.json();
+
+    // Update chart
+    const hist = (data.history || []).slice(-MAX_POINTS);
+    if (hist.length > 0) {
+      rxData.splice(0, rxData.length, ...Array(MAX_POINTS - hist.length).fill(0), ...hist.map(p => p.rx));
+      txData.splice(0, txData.length, ...Array(MAX_POINTS - hist.length).fill(0), ...hist.map(p => p.tx));
+      chart.update('none');
+    }
+
+    // Update totals
+    document.getElementById('totalRx').textContent = fmtBytes(data.totals.rx);
+    document.getElementById('totalTx').textContent = fmtBytes(data.totals.tx);
+
+    // Update device table
+    const tbody = document.getElementById('deviceBody');
+    if (data.devices.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-4">No devices connected</td></tr>';
+    } else {
+      tbody.innerHTML = data.devices.map(d => `
+        <tr>
+          <td>
+            <div class="fw-semibold">${d.hostname || d.mac}</div>
+            <code style="font-size:.75rem">${d.mac}</code>
+          </td>
+          <td>${d.ip || '—'}</td>
+          <td><span class="badge-route badge-${d.routing || 'normal'}">${d.routing || 'normal'}</span></td>
+          <td style="color:#3fb950">${fmtBytes(d.rx)}</td>
+          <td style="color:#58a6ff">${fmtBytes(d.tx)}</td>
+          <td style="color:${sigColor(d.signal)}">${d.signal} dBm</td>
+        </tr>`).join('');
+    }
+
+    document.getElementById('liveStatus').textContent = 'live';
+    document.getElementById('liveDot').className = 'dot dot-green';
+  } catch(e) {
+    document.getElementById('liveStatus').textContent = 'error';
+    document.getElementById('liveDot').className = 'dot dot-red';
+  }
+}
+
+poll();
+setInterval(poll, 2000);
+</script>
+{% endblock %}

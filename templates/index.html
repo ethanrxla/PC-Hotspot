@@ -1,0 +1,133 @@
+{% extends "base.html" %}
+{% block title %}Overview — Lab Network{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-center gap-3 mb-4">
+  <h4 class="mb-0 fw-bold">Overview</h4>
+  <span class="dot {{ 'dot-green' if ap_up else 'dot-red' }}"></span>
+  <span class="text-muted small">AP {{ 'active' if ap_up else 'down' }}</span>
+  <button class="btn btn-sm btn-outline-secondary ms-auto" onclick="restartAP(this)">
+    <i class="bi bi-arrow-clockwise"></i> Restart AP
+  </button>
+</div>
+
+<!-- Stat tiles -->
+<div class="row g-3 mb-4">
+  <div class="col-md-3">
+    <div class="stat-tile">
+      <div class="label">SSID</div>
+      <div class="value" style="font-size:1.3rem">{{ cfg.get('ssid','—') }}</div>
+      <div class="sub">Channel {{ cfg.get('channel','—') }} · {{ '5 GHz' if cfg.get('band') == 'a' else '2.4 GHz' }}</div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="stat-tile">
+      <div class="label">Connected Devices</div>
+      <div class="value text-accent" style="color:var(--accent)">{{ devs | length }}</div>
+      <div class="sub">on {{ cfg.get('ssid','—') }}</div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="stat-tile">
+      <div class="label">Total RX</div>
+      <div class="value" style="color:#3fb950">{{ stats.rx | fmt_bytes }}</div>
+      <div class="sub">since last start</div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="stat-tile">
+      <div class="label">Total TX</div>
+      <div class="value" style="color:#58a6ff">{{ stats.tx | fmt_bytes }}</div>
+      <div class="sub">since last start</div>
+    </div>
+  </div>
+</div>
+
+<!-- AP info + connected devices -->
+<div class="row g-3">
+  <div class="col-md-5">
+    <div class="card h-100">
+      <div class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-wifi text-muted"></i> Access Point
+      </div>
+      <div class="card-body">
+        <table class="table table-sm mb-0">
+          <tbody>
+            <tr><td class="text-muted">Interface</td><td><code>{{ cfg.get('interface','wlp7s0') }}</code></td></tr>
+            <tr><td class="text-muted">SSID</td><td><strong>{{ cfg.get('ssid','—') }}</strong></td></tr>
+            <tr><td class="text-muted">Backend</td><td>{{ cfg.get('backend','hostapd') }}</td></tr>
+            <tr><td class="text-muted">Band</td><td>{{ '5 GHz' if cfg.get('band') == 'a' else '2.4 GHz' }}</td></tr>
+            <tr><td class="text-muted">Channel</td><td>{{ cfg.get('channel','—') }}</td></tr>
+            <tr><td class="text-muted">Security</td><td>{{ cfg.get('wpa_key_mgmt','—') }}</td></tr>
+            <tr><td class="text-muted">Country</td><td>{{ cfg.get('country_code','—') }}</td></tr>
+            <tr><td class="text-muted">WiFi 6 (HE)</td><td>{{ 'Yes' if cfg.get('ieee80211ax') == '1' else 'No' }}</td></tr>
+            <tr><td class="text-muted">Status</td>
+              <td>
+                <span class="dot {{ 'dot-green' if ap_up else 'dot-red' }} me-1"></span>
+                {{ 'Running' if ap_up else 'Stopped' }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-md-7">
+    <div class="card h-100">
+      <div class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-laptop text-muted"></i> Connected Devices
+        <a href="/devices" class="ms-auto btn btn-sm btn-outline-secondary">Manage</a>
+      </div>
+      {% if devs %}
+      <div class="card-body p-0">
+        <table class="table table-sm mb-0">
+          <thead><tr>
+            <th>MAC</th><th>IP</th><th>Signal</th><th>RX / TX</th>
+          </tr></thead>
+          <tbody>
+          {% for d in devs %}
+          {% set lease = leases.get(d.mac, {}) %}
+          <tr>
+            <td><code style="font-size:.8rem">{{ d.mac }}</code>
+              {% if lease.hostname %}<br><span class="text-muted small">{{ lease.hostname }}</span>{% endif %}
+            </td>
+            <td>{{ lease.get('ip','—') }}</td>
+            <td>
+              {% set sig = d.get('signal', -100) %}
+              <span class="text-{{ 'success' if sig > -65 else ('warning' if sig > -80 else 'danger') }}">
+                {{ sig }} dBm
+              </span>
+            </td>
+            <td style="font-size:.8rem">
+              <span style="color:#3fb950">↓ {{ d.get('rx_bytes',0) | fmt_bytes }}</span><br>
+              <span style="color:#58a6ff">↑ {{ d.get('tx_bytes',0) | fmt_bytes }}</span>
+            </td>
+          </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <div class="card-body text-center text-muted py-5">
+        <i class="bi bi-wifi-off" style="font-size:2rem"></i>
+        <p class="mt-2 mb-0">No devices connected</p>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function restartAP(btn) {
+  btn.disabled = true;
+  btn.innerHTML = '<i class="bi bi-arrow-clockwise spin"></i> Restarting…';
+  await fetch('/api/ap/restart', {method:'POST'});
+  setTimeout(() => location.reload(), 2500);
+}
+</script>
+<style>.spin { display:inline-block; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }</style>
+{% endblock %}

@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+  <title>Connect to lab-net</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: -apple-system, 'Segoe UI', system-ui, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+    }
+    .card {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 16px;
+      padding: 2rem 1.5rem;
+      width: 100%;
+      max-width: 420px;
+      box-shadow: 0 8px 32px rgba(0,0,0,.4);
+    }
+    .logo {
+      text-align: center;
+      font-size: 2.5rem;
+      margin-bottom: .5rem;
+    }
+    h1 {
+      text-align: center;
+      font-size: 1.3rem;
+      font-weight: 700;
+      margin-bottom: .3rem;
+    }
+    .sub {
+      text-align: center;
+      color: #8b949e;
+      font-size: .85rem;
+      margin-bottom: 2rem;
+    }
+    .option {
+      display: block;
+      width: 100%;
+      padding: 1rem 1.25rem;
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 12px;
+      margin-bottom: .75rem;
+      cursor: pointer;
+      transition: border-color .15s, background .15s;
+      text-align: left;
+      color: #e6edf3;
+      font-size: .95rem;
+    }
+    .option:hover { border-color: #58a6ff; background: rgba(88,166,255,.06); }
+    .option input[type=radio] { display: none; }
+    .option.selected { border-color: #58a6ff; background: rgba(88,166,255,.1); }
+    .option-icon { font-size: 1.5rem; margin-right: .75rem; }
+    .option-title { font-weight: 600; }
+    .option-desc { font-size: .8rem; color: #8b949e; margin-top: .2rem; padding-left: 2.5rem; }
+    .submit {
+      display: block;
+      width: 100%;
+      padding: .9rem;
+      background: #238636;
+      color: white;
+      border: none;
+      border-radius: 10px;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      margin-top: 1.25rem;
+      transition: background .15s;
+    }
+    .submit:hover { background: #2ea043; }
+    .footer {
+      text-align: center;
+      font-size: .75rem;
+      color: #8b949e;
+      margin-top: 1.25rem;
+    }
+  </style>
+</head>
+<body>
+<div class="card">
+  <div class="logo">📡</div>
+  <h1>lab-net</h1>
+  <p class="sub">Choose how your connection is routed</p>
+
+  <form method="POST" action="/portal/choose" id="form">
+    <input type="hidden" name="ip" value="{{ ip }}">
+
+    <label class="option" id="opt-normal" onclick="select('normal')">
+      <input type="radio" name="mode" value="normal" id="r-normal" checked>
+      <span class="option-icon">🌐</span><span class="option-title">Direct — No VPN</span>
+      <div class="option-desc">Connect directly to the internet. Fastest speed.</div>
+    </label>
+
+    <label class="option" id="opt-vpn" onclick="select('vpn')">
+      <input type="radio" name="mode" value="vpn" id="r-vpn">
+      <span class="option-icon">🛡️</span><span class="option-title">ProtonVPN — US Server</span>
+      <div class="option-desc">All your traffic encrypted and routed through ProtonVPN.</div>
+    </label>
+
+    <label class="option" id="opt-tor" onclick="select('tor')">
+      <input type="radio" name="mode" value="tor" id="r-tor">
+      <span class="option-icon">🧅</span><span class="option-title">Tor — Anonymous</span>
+      <div class="option-desc">Maximum anonymity. Slower speeds. Exit nodes may vary.</div>
+    </label>
+
+    <button type="submit" class="submit">Connect →</button>
+  </form>
+
+  <p class="footer">lab-net · Boca Raton · You can change this anytime in Discord</p>
+</div>
+
+<script>
+function select(mode) {
+  ['normal','vpn','tor'].forEach(m => {
+    document.getElementById('opt-'+m).classList.remove('selected');
+    document.getElementById('r-'+m).checked = false;
+  });
+  document.getElementById('opt-'+mode).classList.add('selected');
+  document.getElementById('r-'+mode).checked = true;
+}
+select('normal');
+</script>
+</body>
+</html>

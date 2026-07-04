@@ -1,0 +1,17 @@
+[Interface]
+# This machine's WireGuard private key (generate with: wg genkey)
+PrivateKey = REPLACE_WITH_PRIVATE_KEY
+Address    = 10.200.0.1/24
+ListenPort = 51820
+DNS        = 1.1.1.1
+
+# Routing: only clients assigned "vpn" mode are sent through this tunnel
+# (handled by iptables in the dashboard — no PostUp/Down needed here)
+
+[Peer]
+# Your VPN peer — either a remote WireGuard server you control,
+# or a provider config (Mullvad/ProtonVPN export a wg0.conf directly)
+PublicKey  = REPLACE_WITH_PEER_PUBLIC_KEY
+Endpoint   = REPLACE_WITH_PEER_IP:51820
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
