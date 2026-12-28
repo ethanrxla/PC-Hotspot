@@ -1,0 +1,46 @@
+namespace hotspot
+
+priv fn test_packet(port: u16) -> Packet {
+    Packet { key: FlowKey { src: "192.0.2.7", dst: "198.51.100.9", sport: 40000, port }, proto: 6, offset: 40 }
+}
+
+test "bypass ports, exemptions, control and strict defaults" {
+    let r = Rules {}
+    let doh = Rules {}
+    assert add_list(mut doh, "DoH", true, "198.51.100.9") == 1
+    let filtered = DevicePolicy {}
+    let off = DevicePolicy { mode: "off" }
+    let ports: Vec<u16> = [1194, 51820, 500, 4500, 1701, 1723, 853, 443]
+    for port in ports {
+        let p = test_packet(port)
+        assert classify(p, filtered, r, doh) is .Stop(_)
+        assert classify(p, off, r, doh) is .Pass
+        p.proto = 17
+        assert classify(p, filtered, r, doh) is .Stop(_)
+    }
+    assert classify(test_packet(9090), off, r, doh) is .Stop(_)
+    assert classify(test_packet(80), DevicePolicy { mode: "strict" }, r, doh) is .Stop(_)
+    assert classify(test_packet(443), filtered, r, r) is .Tls
+    assert classify(test_packet(53), filtered, r, doh) is .Dns
+    assert add_list(mut r, "Tor", true, "198.51.100.0/24") == 1
+    assert classify(test_packet(80), filtered, r, doh) is .Stop(s) && s == "Tor"
+}
+
+test "IPv4 SYN reset and UDP DNS reply swap endpoints" {
+    let syn: Vec<u8> = [69,0,0,40,0,0,0,0,64,6,0,0,192,0,2,7,198,51,100,9,
+        156,64,1,187,255,255,255,255,0,0,0,0,80,2,0,0,0,0,0,0]
+    let p = packet(syn) ?? test_packet(0)
+    assert p.key == test_packet(443).key
+    let rst = packet(reset(syn, p)) ?? test_packet(0)
+    assert rst.flags == 20 && rst.ack == 0 && rst.key.src == p.key.dst && rst.key.port == p.key.sport
+    let udp = Packet { proto: 17, ..test_packet(53) }
+    let wire = reply(syn, udp, 0, 0, 0, [4,5])
+    assert packet(wire) is .Some(q) && q.offset == 28 && q.key.sport == 53
+    for i in 0..wire.len() { assert packet(wire[..i]).is_none() }
+}
+
+test "IP lengths and transport offsets are bounded" (seed: u64, mut t: std.Tape) {
+    let d: Vec<u8> = []
+    for _ in 0..(seed % 16 + t.pick(512)) { d.push(t.pick(256).to_u8()) }
+    if packet(d) is .Some(p) { assert p.offset <= d.len() }
+}

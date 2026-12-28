@@ -1,0 +1,65 @@
+namespace hotspot
+
+// ClientHello may span both TCP segments and multiple handshake records.
+// Only inspect the first handshake. Never log record bytes or handshake keys.
+pub struct Hello { name: str, ech: bool }
+
+pub enum Inspection { Pending, Rejected, Ready(Hello) }
+
+priv fn hello_body(body: [u8]) -> Option<Hello> {
+    let r = std.bytes.Reader.new(body)
+    r.skip(34)?
+    let session = r.u8()?
+    if session > 32 { return .None }
+    r.skip(session.to_u64())?
+    let suites = r.u16_be()?
+    if suites < 2 || suites % 2 != 0 { return .None }
+    r.skip(suites.to_u64())?
+    let methods = r.u8()?
+    if methods == 0 { return .None }
+    r.skip(methods.to_u64())?
+    if r.u16_be()?.to_u64() != r.remaining() { return .None }
+    let name = ""
+    let ech = false
+    while r.remaining() != 0 {
+        let kind = r.u16_be()?
+        let size = r.u16_be()?
+        let data = r.take(size.to_u64())?
+        if kind == 0xfe0d { ech = true }
+        if kind == 0 {
+            if !name.is_empty() { return .None }
+            let names = std.bytes.Reader.new(data)
+            if names.u16_be()?.to_u64() != names.remaining() || names.u8()? != 0 { return .None }
+            let len = names.u16_be()?.to_u64()
+            if len == 0 || len > 253 || names.remaining() != len { return .None }
+            let wire = names.take(len)?
+            for c in wire {
+                if c <= 32 || c >= 127 { return .None }
+            }
+            name = std.text.from_utf8_slice(wire) ?? return .None
+        }
+    }
+    if name.is_empty() { return .None }
+    .Some(Hello { name, ech })
+}
+
+pub fn inspect_tls(bytes: [u8]) -> Inspection {
+    let r = std.bytes.Reader.new(bytes)
+    let body = Vec.new<u8>()
+    while r.remaining() >= 5 {
+        if r.u8() != .Some(22) || r.u8() != .Some(3) || (r.u8() ?? 255) > 3 { return .Rejected }
+        let len = (r.u16_be() ?? 0).to_u64()
+        if len == 0 || len > 16384 || body.len() + len > 65536 { return .Rejected }
+        let .Some(fragment) = r.take(len) else { return .Pending }
+        body.push_bytes(fragment)
+        if body.len() < 4 { continue }
+        if body[0] != 1 || body[1] != 0 { return .Rejected }
+        let end = 4 + body[2].to_u64() * 256 + body[3].to_u64()
+        if end > 65536 { return .Rejected }
+        if body.len() >= end {
+            let .Some(hello) = hello_body(body[4..end]) else { return .Rejected }
+            return .Ready(hello)
+        }
+    }
+    .Pending
+}

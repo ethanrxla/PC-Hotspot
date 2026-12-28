@@ -1,0 +1,17 @@
+namespace hotspot
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Divert, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let args = std.os.args()
+        let root = std.path.join(std.sys.Env.var("ProgramData") ?? return 1, "PC-Hotspot")
+        if args.len() == 1 && args[0] == "run" { return run_engine(root) }
+        if args.len() == 2 && args[0] == "bench" { return benchmark(args[1]) }
+        if args.len() == 1 && args[0] == "driver-check" {
+            let error = open_driver([1], 2)
+            Divert.close()
+            std.sys.Stdio.eprintln("WinDivert filter validation code $error")
+            return if error == 0 { 0 } else { 1 }
+        }
+        admin(args, root)
+    }
+}

@@ -1,0 +1,125 @@
+#requires -Version 5.1
+param(
+    [int]$EnginePid,
+    [string]$Root = (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'PC-Hotspot'),
+    [switch]$ScheduledMonitor
+)
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\hotspot.ps1" -Root $Root -EnginePid $EnginePid
+
+function Invoke-TaskMonitor([string]$ScriptPath, [int]$ProcessId) {
+    # Task Scheduler can kill an entire job object. Win32_Process.Create runs
+    # outside the caller's job, so this monitor can finish stopping tethering.
+    # https://learn.microsoft.com/windows/win32/procthread/job-objects
+    $exe = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+    $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow = [uint16]0}
+    $options = @{
+        CommandLine = '"{0}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}" -EnginePid {2} -ScheduledMonitor' -f $exe, $ScriptPath, $ProcessId
+        CurrentDirectory = Split-Path -Parent $ScriptPath
+        ProcessStartupInformation = $startup
+    }
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $options
+    if ($created.ReturnValue -ne 0) { throw "Watchdog launch failed ($($created.ReturnValue))." }
+    $child = [Diagnostics.Process]::GetProcessById($created.ProcessId)
+    try {
+        # Engine retains a handle to this launcher. Propagate monitor death.
+        $null = $child.Handle
+        $child.WaitForExit()
+        if ($child.ExitCode -ne 0) { throw 'Scheduled monitor failed.' }
+    } finally { $child.Dispose() }
+}
+
+function Test-EngineHeartbeat($Engine, [string]$Path) {
+    # Tolerate a read during the engine's truncate/write window.
+    for ($i = 0; $i -lt 4; $i++) {
+        if ($Engine.HasExited) { return $false }
+        try {
+            $stamp = [IO.File]::GetLastWriteTimeUtc($Path)
+            $age = ([datetime]::UtcNow - $stamp).TotalSeconds
+            if ($age -gt 30 -or $age -lt -1 -or $stamp -lt $Engine.StartTime.ToUniversalTime()) {
+                return $false
+            }
+            $owner = [IO.File]::ReadAllText($Path).Trim()
+            if ($owner) { return $owner -eq [string]$Engine.Id }
+        } catch [IO.IOException] {}
+        Start-Sleep -Milliseconds 25
+    }
+    return $false
+}
+
+function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
+    $heartbeat = Join-Path $Path 'heartbeat.txt'
+    $devices = Join-Path $Path 'devices.json'
+    $status = Join-Path $Path 'status.json'
+    $reason = 'Hotspot initialization failed'
+    try {
+        Stop-MobileHotspot $Manager
+        Write-HotspotJson $devices @()
+        Write-HotspotJson $status (Get-HotspotStatus $Manager 0 'Starting')
+        $vendors = Import-HotspotVendors
+        $session = Get-AccessPoint (Join-Path $Path 'access-point.dpapi')
+        if (!(Test-EngineHeartbeat $Engine $heartbeat)) {
+            $reason = 'Engine not ready'
+            throw $reason
+        }
+        Start-MobileHotspot $Manager $session
+
+        $waiting = [Diagnostics.Stopwatch]::StartNew()
+        $index = 0
+        while ($true) {
+            $reason = 'Engine stopped'
+            if ($Engine.HasExited) { break }
+            $reason = 'Engine heartbeat expired'
+            if (!(Test-EngineHeartbeat $Engine $heartbeat)) { break }
+            $reason = 'Mobile Hotspot turned off'
+            if ($Manager.TetheringOperationalState -ne 'On') { break }
+            $reason = 'Unexpected ICS adapter or subnet'
+            $current = Get-HotspotIndex
+            if (!$index -and !$current -and $waiting.Elapsed.TotalSeconds -lt 10) {
+                $reason = 'Engine stopped'
+                if ($Engine.WaitForExit(250)) { break }
+                continue
+            }
+            if (!$current -or ($index -and $current -ne $index)) { break }
+            $index = $current
+            if ($Engine -is [Diagnostics.Process]) {
+                $covered = [IO.File]::ReadAllText("$Path/captured.json") | ConvertFrom-Json
+                if ($index -notin @($covered)) { break }
+            }
+            $reason = 'Device monitor failed'
+            $clients = @(Get-HotspotDevices $Manager $index $vendors)
+            Write-HotspotJson $devices $clients
+            Write-HotspotJson $status (Get-HotspotStatus $Manager $index '' $session.Ssid)
+            $reason = 'Engine stopped'
+            if ($Engine.WaitForExit(2000)) { break }
+        }
+    } finally {
+        # Never let a file error, stale PID, or failed device refresh bypass stop.
+        for ($attempt = 1; ; $attempt++) {
+            try { Stop-MobileHotspot $Manager; break }
+            catch {
+                if ($attempt -ge 3) {
+                    Write-HotspotJson $status (Get-HotspotStatus $Manager 0 'Could not stop Mobile Hotspot')
+                    throw
+                }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+        Write-HotspotJson $status (Get-HotspotStatus $Manager 0 $reason)
+        Write-HotspotJson $devices @()
+    }
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+& "$PSScriptRoot\prepare-data.ps1" -Root $Root
+if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -and !$ScheduledMonitor) {
+    Invoke-TaskMonitor $PSCommandPath $EnginePid
+    return
+}
+$engine = [Diagnostics.Process]::GetProcessById($EnginePid)
+try {
+    # Hold the process handle throughout to avoid PID reuse races.
+    $null = $engine.Handle
+    if ($engine.ProcessName -ne 'pc-hotspot') { throw 'Unexpected engine process.' }
+    Invoke-HotspotWatchdog $engine (Get-HotspotManager) $Root
+} finally { $engine.Dispose() }

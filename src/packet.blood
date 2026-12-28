@@ -1,0 +1,144 @@
+namespace hotspot
+
+@derive(Eq)
+priv struct FlowKey {
+    src: str
+    dst: str
+    sport: u16
+    port: u16
+}
+
+priv struct Packet {
+    key: FlowKey
+    proto: u8
+    offset: u64
+    seq: u32 = 0
+    ack: u32 = 0
+    flags: u8 = 0
+}
+
+priv fn read16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() * 256 + data[at + 1].to_u16()
+}
+
+priv fn address(data: [u8]) -> str {
+    if data.len() == 4 { return "${data[0]}.${data[1]}.${data[2]}.${data[3]}" }
+    let ip: [u8; 16] = [0; 16]
+    for i in 0..16 { ip[i] = data[i] }
+    std.sys.Ipv6Addr.from_octets(ip).text()
+}
+
+priv fn packet(data: [u8]) -> Option<Packet> {
+    if data.len() < 20 { return .None }
+    let v6 = data[0] >> 4 == 6
+    let at: u64 = 40
+    let proto = data[9]
+    if v6 {
+        if data.len() < 40 || read16(data, 4).to_u64() + 40 != data.len() { return .None }
+        proto = data[6]
+        // No routing headers, fragmented transport or unbounded chains.
+        while proto == 0 || proto == 60 {
+            if at + 2 > data.len() || at > 2048 { return .None }
+            proto = data[at]
+            at += (data[at + 1].to_u64() + 1) * 8
+        }
+        if proto == 43 || proto == 44 || proto == 51 || at > data.len() { return .None }
+    } else {
+        at = (data[0] & 15).to_u64() * 4
+        if data[0] >> 4 != 4 || at < 20 || at > data.len() ||
+            read16(data, 2).to_u64() != data.len() || read16(data, 6) & 0x3fff != 0 {
+            return .None
+        }
+    }
+    let src = if v6 { address(data[8..24]) } else { address(data[12..16]) }
+    let dst = if v6 { address(data[24..40]) } else { address(data[16..20]) }
+    let key = FlowKey { src, dst, sport: 0, port: 0 }
+    if proto != 6 && proto != 17 { return .Some(Packet { key, proto, offset: at }) }
+    let r = std.bytes.Reader.new(data[at..])
+    key.sport = r.u16_be()?
+    key.port = r.u16_be()?
+    if proto == 17 {
+        let n = r.u16_be()?.to_u64()
+        if n < 8 || at + n != data.len() { return .None }
+        return .Some(Packet { key, proto, offset: at + 8 })
+    }
+    let seq = r.u32_be()?
+    let ack = r.u32_be()?
+    let len = (r.u8()? >> 4).to_u64() * 4
+    let flags = r.u8()?
+    if len < 20 || at + len > data.len() { return .None }
+    .Some(Packet { key, proto, offset: at + len, seq, ack, flags })
+}
+
+priv enum Action { Pass, Stop(str), Dns, Tls }
+
+priv fn classify(p: Packet, device: DevicePolicy, rules: Rules, doh: Rules) -> Action {
+    let port = p.key.port
+    if port == 9090 { return .Stop("control") }
+    if device.mode == "off" { return .Pass }
+    if p.proto == 50 || p.proto == 47 { return .Stop("vpn-protocol") }
+    if port == 53 { return .Dns }
+    if port == 853 { return .Stop("encrypted-dns") }
+    if port == 1194 || port == 51820 || port == 500 || port == 4500 || port == 1701 || port == 1723 {
+        return .Stop("vpn-port")
+    }
+    if port == 443 && p.proto == 17 { return .Stop("quic") }
+    if port == 443 && !ip_rule(doh, p.key.dst).is_empty() { return .Stop("doh") }
+    let matched = ip_rule(rules, p.key.dst)
+    if !matched.is_empty() { return .Stop(matched) }
+    if port == 443 { return .Tls }
+    if device.mode == "strict" && !(p.proto == 17 && port == 67) && p.proto != 58 {
+        return .Stop("strict")
+    }
+    .Pass
+}
+
+// Only TCP sequence space wraps. All lengths, slice indices and dates stay checked.
+@overflow(wrap)
+priv fn advance(seq: u32, n: u64) -> u32 { seq + n.to_u32() }
+
+priv fn reply(data: [u8], p: Packet, flags: u8, seq: u32, ack: u32, body: [u8]) -> Vec<u8> {
+    let v6 = data[0] >> 4 == 6
+    let len = body.len() + (if p.proto == 6 { 20 } else { 8 })
+    if len > 65515 { return [] }
+    let out = Vec.with_capacity<u8>(40 + len)
+    if v6 {
+        out.push_u32_be(0x60000000)
+        out.push_u16_be(len.to_u16())
+        out.push(p.proto)
+        out.push(64)
+        out.push_bytes(data[24..40])
+        out.push_bytes(data[8..24])
+    } else {
+        out.push_u16_be(0x4500)
+        out.push_u16_be((len + 20).to_u16())
+        out.push_u32_be(0)
+        out.push(64)
+        out.push(p.proto)
+        out.push_u16_be(0)
+        out.push_bytes(data[16..20])
+        out.push_bytes(data[12..16])
+    }
+    out.push_u16_be(p.key.port)
+    out.push_u16_be(p.key.sport)
+    if p.proto == 6 {
+        out.push_u32_be(seq)
+        out.push_u32_be(ack)
+        out.push(0x50)
+        out.push(flags)
+        out.push_u16_be(65535)
+        out.push_u32_be(0)
+    } else {
+        out.push_u16_be(len.to_u16())
+        out.push_u16_be(0)
+    }
+    out.push_bytes(body)
+    out
+}
+
+priv fn reset(data: [u8], p: Packet) -> Vec<u8> {
+    if p.proto != 6 || p.flags & 4 != 0 { return [] }
+    if p.flags & 16 != 0 { return reply(data, p, 4, p.ack, 0, []) }
+    let n = data.len() - p.offset + (p.flags & 1).to_u64() + ((p.flags >> 1) & 1).to_u64()
+    reply(data, p, 20, 0, advance(p.seq, n), [])
+}

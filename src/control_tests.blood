@@ -1,0 +1,26 @@
+namespace hotspot
+
+test "device changes validate and persist canonical identities" {
+    let p: Vec<Profile> = []
+    let mac = "02:00:00:00:00:ab"
+    assert apply_change(mut p, "mode", Change { mac: "02-00-00-00-00-AB", value: "strict" })
+    assert !apply_change(mut p, "mode", Change { mac: mac.clone(), value: "disabled" })
+    assert !apply_change(mut p, "allow", Change { mac: "x", value: "example.org" })
+    assert apply_change(mut p, "allow", Change { mac: mac.clone(), value: "Example.Org." })
+    assert apply_change(mut p, "allow", Change { mac: mac.clone(), value: "example.org" })
+    assert p.len() == 1 && p[0].policy.allow.len() == 1
+    provide { std.sys.MemFs } {
+        store_json("profiles.json", p)?
+        let saved = profiles_at(".") ?? []
+        assert profile_for(saved, mac).mode == "strict"
+        assert profile_for(saved, "").mode == "filtered"
+    }
+}
+
+test "control rejects DNS rebinding, foreign origins and missing tokens" {
+    let host = "127.0.0.1:9090"
+    assert authorized(host, "", "Bearer test", "test")
+    assert !authorized(host, "", "", "test")
+    assert !authorized(host, "https://example.com", "Bearer test", "test")
+    assert !authorized("example.com", "", "Bearer test", "test")
+}

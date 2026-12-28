@@ -1,0 +1,55 @@
+namespace hotspot
+
+priv fn run_api(listener: std.os.Fd, root: str, secret: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let stop = std.tasks.scope_token()
+        provide { Control(root, secret) } {
+            try {
+                http.serve_on(listener, http.ServeOptions { tick_ms: .Some(200) }, { _ =>
+                    if stop.is_cancelled() { .Stop } else { .Continue }
+                })?
+                true
+            } catch { _ => false }
+        }
+    }
+}
+
+priv fn admin_request(args: Vec<str>, token: str) -> Option<http.ClientRequest> {
+    let url = "http://127.0.0.1:9090/api/"
+    if args.len() == 0 { return .None }
+    let cmd = args[0]
+    let request = match cmd {
+        "status" | "devices" if args.len() == 1 => http.ClientRequest.get("$url$cmd")
+        "log" if args.len() == 2 && args[1] == "tail" => http.ClientRequest.get("${url}log")
+        "lists" if args.len() == 2 && args[1] == "update" => http.ClientRequest.post("${url}lists/update")
+        "mode" | "allow" | "deny" if args.len() == 3 =>
+            http.ClientRequest.post("$url$cmd").with_json(Change { mac: args[1].clone(), value: args[2].clone() })
+        _ => return .None
+    }
+    .Some(request.with_bearer(token) ?? return .None)
+}
+
+priv fn admin(args: Vec<str>, root: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, http.Client } {
+    let token = std.sys.Fs.read_text("$root/admin.token") ?? ""
+    let .Some(request) = admin_request(args, token) else {
+        std.sys.Stdio.eprintln("pc-hotspot run | status | devices | mode <mac> filtered|strict|off | allow/deny <mac> <domain> | lists update | log tail")
+        return 2
+    }
+    if !token.is_empty() {
+        if (try http.Client.execute(request)) is .Ok(answer) {
+            std.sys.Stdio.write_out(answer.body) ?? return 1
+            std.sys.Stdio.write_out("\n") ?? return 1
+            return if answer.is_ok() { 0 } else { 1 }
+        }
+    }
+    if args[0] == "status" {
+        let saved = read_json("$root/status.json", Status { reason: "No watchdog status" })
+        std.sys.Stdio.eprintln("Engine unavailable. Last watchdog report follows.")
+        std.sys.Stdio.write_out("${std.json.encode(saved)}\n") ?? return 1
+    } else {
+        std.sys.Stdio.eprintln("Local control unavailable. Run as administrator with the engine running.")
+    }
+    1
+}

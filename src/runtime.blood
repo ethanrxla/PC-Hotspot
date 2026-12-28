@@ -1,0 +1,107 @@
+namespace hotspot
+
+
+priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>) -> bool
+    needs { std.sys.Env, std.sys.Process, Divert, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let .Some(lists) = read_lists(root) else {
+        std.sys.Stdio.eprintln("Incomplete feed cache. See lists.json.")
+        return false
+    }
+    store_json("$root/captured.json", indices)?
+    let err = open_driver(indices, 0)
+    defer Divert.close()
+    if err != 0 {
+        std.sys.Stdio.eprintln("WinDivert open failed ($err)")
+        return false
+    }
+    defer { let _ = shell_script("stop") }
+    let e = Engine {}
+    e.counters = read_json("$root/counters.json", Counters {})
+    let buffer = Vec.filled<u8>(65575, 0)
+    let index: u32 = 0
+    let layer: u32 = 0
+    let tick: u64 = 0
+    let owner = "${Divert.pid()}"
+    scope {
+        let stop = std.tasks.scope_token()
+        while !stop.is_cancelled() {
+            let now = seconds()
+            if now != tick {
+                if tick == 0 || e.counters.day != now / 86400 { rotate(root, now / 86400)? }
+                if e.counters.day != now / 86400 { e.counters = Counters { day: now / 86400 } }
+                tick = now
+                expire(mut e.streams, now)
+                if snapshots.try_recv() is .Ok(snapshot) { lists = snapshot }
+                e.profiles = profiles_at(root) ?? return false
+                e.clients = read_json<Vec<Client>>("$root/devices.json", [])
+                store_json("$root/counters.json", e.counters)?
+                std.sys.Fs.write_atomic("$root/heartbeat.txt", owner)?
+                if Divert.watch() == 0 { return false }
+            }
+            let n = Divert.receive(mut buffer, mut index, mut layer)
+            if n < 0 { return false }
+            if n > 0 && !dispatch(root, mut e, lists, mut buffer[..n.to_u64()], layer, index)? { return false }
+        }
+    }
+    false
+}
+
+priv fn shell_script(script: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let win = std.sys.Env.var("SystemRoot") ?? return false
+    let cmd = std.sys.command(std.path.join(win, "System32/WindowsPowerShell/v1.0/powershell.exe"))
+    cmd.args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", if script == "stop" { "scripts/hotspot.ps1" } else { "scripts/$script.ps1" }]
+    if script == "stop" { cmd.args.push("stop") }
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    result.is_some()
+}
+
+priv fn run_engine(root: str) -> u8
+    needs { Divert, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs,
+        std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
+    if !shell_script("prepare-data") {
+        std.sys.Stdio.eprintln("Cannot secure ProgramData. Run elevated from the installation or checkout root.")
+        return 1
+    }
+    let indices = read_json<Vec<u32>>("$root/adapters.json", [])
+    if indices.is_empty() {
+        std.sys.Stdio.eprintln("No Wi-Fi Direct adapter")
+        return 1
+    }
+    let listener = http.listen(9090) ?? return 1
+    defer std.sys.Net.close_quiet(move listener)
+    let token = std.enc.hex_str(std.sys.Random.bytes(32) ?? return 1)
+    std.sys.Fs.write_atomic("$root/admin.token", token) ?? return 1
+    let win = std.sys.Env.var("SystemRoot") ?? return 1
+    let _ = update_lists(root, false, win)
+    let snapshots = std.sync.Channel.new<Lists>(1)
+    defer std.sync.Channel.release(move snapshots)
+    scope {
+        let api = fork { run_api(listener, root, token) }
+        let updater = fork { refresh(root, snapshots, win) }
+        let _ = capture(root, snapshots, indices) ?? false
+        std.tasks.Task.cancel(move api)
+        std.tasks.Task.cancel(move updater)
+    }
+    std.sys.Stdio.eprintln("Engine stopped. Check the watchdog status.")
+    1
+}
+
+priv fn refresh(root: str, snapshots: std.sync.Channel<Lists>, win: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let next = seconds() + 1800
+    while true {
+        let force = std.sys.Fs.exists("$root/refresh") ?? false
+        if force || seconds() >= next {
+            if force { std.sys.Fs.remove("$root/refresh") ?? return false }
+            if update_lists(root, force, win) {
+                if read_lists(root) is .Some(lists) {
+                    if snapshots.send(move lists).is_err() { return false }
+                }
+            }
+            next = seconds() + 1800
+        }
+        std.tasks.sleep(std.time.millis(2000)) ?? return false
+    }
+    false
+}

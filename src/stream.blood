@@ -1,0 +1,78 @@
+namespace hotspot
+
+// A flow is bound to its capture layer and lease. Buffer the first flight
+// until the complete ClientHello is approved. Never release gaps or overlaps.
+priv struct Stream {
+    key: FlowKey
+    layer: u32
+    index: u32
+    mac: str
+    seen: u64
+    next: u32
+    server: u32 = 0
+    data: Vec<u8> = []
+    held: Vec<Vec<u8>> = []
+    allowed: bool = false
+}
+
+priv enum Step { Pass, Hold, Release(Hello), Reject, Answer(Vec<u8>), Query(Vec<u8>) }
+
+priv fn stream_step(mut s: Stream, p: Packet, wire: [u8]) -> Step {
+    let dns = p.key.port == 53
+    let body = wire[p.offset..]
+    if p.flags & 2 != 0 {
+        if !body.is_empty() { return .Reject }
+        if dns { return .Answer(reply(wire, p, 18, s.server, s.next, [])) }
+        return .Pass
+    }
+    if s.allowed { return .Pass }
+    if dns && p.ack != advance(s.server, 1) { return .Reject }
+    if body.is_empty() { return if dns { .Hold } else { .Pass } }
+    if p.seq != s.next { return .Hold }
+    if s.data.len() + body.len() > 65537 { return .Reject }
+    s.next = advance(s.next, body.len())
+    s.data.push_bytes(body)
+    if dns {
+        if s.data.len() >= 2 && s.data.len() >= 2 + read16(s.data, 0).to_u64() {
+            let .Some(query) = dns_unframe(s.data) else { return .Reject }
+            return .Query(query)
+        }
+        return .Answer(reply(wire, p, 16, p.ack, s.next, []))
+    }
+    match inspect_tls(s.data) {
+        .Rejected => .Reject
+        .Pending => {
+            if s.held.len() >= 48 { return .Reject }
+            let part: Vec<u8> = []
+            part.push_bytes(wire)
+            s.held.push(part)
+            .Hold
+        }
+        .Ready(hello) => .Release(hello)
+    }
+}
+
+priv fn hello_policy(rules: Rules, device: DevicePolicy, hello: Hello) -> Decision {
+    let result = decide(rules, device, hello.name)
+    if hello.ech && !result.blocked && !result.explicitly_allowed {
+        return Decision { blocked: true, rule: "ech" }
+    }
+    result
+}
+
+priv fn find_stream(streams: Vec<Stream>, key: FlowKey, layer: u32, index: u32, mac: str) -> u64 {
+    for i in 0..streams.len() {
+        let .Some(s) = streams.get_view(i) else { break }
+        if s.layer == layer && s.index == index && s.key == key && s.mac == mac { return i }
+    }
+    streams.len()
+}
+
+priv fn expire(mut streams: Vec<Stream>, now: u64) {
+    let i = streams.len()
+    while i > 0 {
+        i -= 1
+        let limit: u64 = if streams[i].allowed { 600 } else { 15 }
+        if now > streams[i].seen + limit { let _ = streams.swap_remove(i) ?? return }
+    }
+}

@@ -1,0 +1,196 @@
+namespace hotspot
+
+priv fn dns_test_query(kind: u16) -> Vec<u8> {
+    let msg: Vec<u8> = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04TeSt\x07example\x00"
+    msg.push_u16_be(kind)
+    msg.push_u16_be(1)
+    msg
+}
+
+priv fn dns_test_edns(kind: u16) -> Vec<u8> {
+    let msg = dns_test_query(kind)
+    msg.put_u16_be(10, 1)
+    msg.push_bytes(b"\x00\x00\x29\x10\x00\x00\x00\x80\x00\x00\x06\x00\x0c\x00\x02\x00\x00")
+    msg
+}
+
+test "dns preserves query case and EDNS options, returns empty OPT for synthetic replies" {
+    let raw = dns_test_edns(1)
+    let assert .Some(q) = dns_parse(raw)
+    assert q.id == 0x1234
+    assert q.name == "test.example"
+    assert q.kind == 1
+    assert q.udp_size == 1232
+    assert dns_forward(q, "") == raw
+    assert !dns_cacheable(q)
+    let answer = dns_block(q, false)
+    let assert .Some(parsed) = dns_reply(answer)
+    assert parsed.has_opt
+    assert parsed.records.len() == 2
+    assert parsed.records[1].ttl == 0x8000
+    assert parsed.records[1].rdata.is_empty()
+    let forwarded = dns_forward(q, "safe.example")
+    let assert .Some(f) = dns_parse(forwarded)
+    assert f.name == "safe.example"
+    assert f.opt == q.opt
+    let upstream = raw.clone()
+    upstream.put_u16_be(2, 0x8180)
+    let assert .Some(result) = dns_answer(q, "", upstream)
+    assert result == upstream
+}
+
+test "dns local answers are zero addresses, NXDOMAIN, SERVFAIL, TC and NODATA" {
+    for kind in [1u16, 28, 16, 64, 65] {
+        let assert .Some(q) = dns_parse(dns_test_query(kind))
+        let assert .Some(a) = dns_reply(dns_block(q, false))
+        if kind == 1 || kind == 28 {
+            assert a.records.len() == 1
+            assert a.records[0].kind == kind
+            assert a.records[0].rdata == Vec.filled<u8>(if kind == 1 { 4 } else { 16 }, 0)
+        } else {
+            assert a.flags == 0x8183
+            assert a.records.is_empty()
+        }
+        assert dns_u16(dns_block(q, true), 2) == 0x8183
+        assert dns_u16(dns_empty(q), 2) == 0x8180
+        assert dns_u16(dns_fail(q), 2) == 0x8182
+        assert dns_u16(dns_truncated(q), 2) == 0x8380
+        if kind == 64 || kind == 65 {
+            let assert .Some(stripped) = dns_answer(q, "", dns_block(q, true))
+            assert stripped == dns_empty(q)
+        }
+    }
+}
+
+test "dns rewrites SafeSearch with original question, CNAME and validated addresses" {
+    let assert .Some(q) = dns_parse(dns_test_query(1))
+    let target = "forcesafesearch.example"
+    let assert .Some(up) = dns_parse(dns_forward(q, target))
+    let response = dns_block(up, false)
+    response.put_u16_be(2, 0x81a0)
+    response.put_u16_be(6, 2)
+    response.push_bytes(b"\x05other\x00\x00\x01\x00\x01\x00\x00\x00\x10\x00\x04\x00\x00\x00\x00")
+    assert dns_answer(q, "", response).is_none()
+    let assert .Some(out) = dns_answer(q, target, response)
+    let assert .Some(reply) = dns_reply(out)
+    assert reply.flags == 0x8180
+    assert reply.name == q.name
+    assert reply.records.len() == 2
+    assert reply.records[0].kind == 5
+    assert reply.records[0].rdata == dns_target(target)
+    assert reply.records[1].kind == 1
+    assert reply.records[1].owner == dns_target(target)
+    response.put_u16_be(0, 0xdead)
+    assert dns_answer(q, target, response).is_none()
+}
+
+test "dns drops mixed SVCB and HTTPS records while relocating compressed names" {
+    let assert .Some(q) = dns_parse(dns_test_query(255))
+    let upstream = dns_empty(q)
+    upstream.put_u16_be(6, 3)
+    upstream.put_u16_be(10, 1)
+    upstream.push_bytes(b"\xc0\x0c\x00\x40\x00\x01\x00\x00\x00\x10\x00\x03\x00\x01\x00")
+    let cname = upstream.len() + 12
+    upstream.push_bytes(b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x10\x00\x08\x05alias\xc0\x11")
+    upstream.push_u16_be(0xc000 | cname.to_u16())
+    upstream.push_bytes(b"\x00\x01\x00\x01\x00\x00\x00\x10\x00\x04\x00\x00\x00\x00")
+    upstream.push_bytes(b"\xc0\x0c\x00\x41\x00\x01\x00\x00\x00\x10\x00\x03\x00\x01\x00")
+    let assert .Some(out) = dns_answer(q, "", upstream)
+    let assert .Some(reply) = dns_reply(out)
+    assert !reply.strip
+    assert reply.records.len() == 2
+    assert reply.records[0].rdata == dns_target("alias.example")
+    assert reply.records[1].owner == dns_target("alias.example")
+}
+
+test "dns cache ages TTLs, binds the question and restores transaction ID and case" {
+    let raw = dns_test_query(1)
+    let assert .Some(q) = dns_parse(raw)
+    assert dns_cacheable(q)
+    let response = dns_block(q, false)
+    assert dns_ttl(response) == 30
+    raw.put_u16_be(0, 0x7654)
+    raw[13] = 't'
+    let assert .Some(new_q) = dns_parse(raw)
+    let assert .Some(hit) = dns_cached(response, new_q, 7)
+    assert dns_u16(hit, 0) == 0x7654
+    assert hit[13] == 't'
+    assert dns_ttl(hit) == 23
+    assert dns_cached(response, q, 30).is_none()
+    assert dns_ttl(dns_truncated(q)) == 0
+    assert dns_ttl(dns_fail(q)) == 0
+    let assert .Some(aaaa) = dns_parse(dns_test_query(28))
+    assert dns_cached(response, aaaa, 0).is_none()
+    assert dns_answer(aaaa, "", response).is_none()
+}
+
+test "dns TCP accepts exactly one complete frame, rejects oversized messages" {
+    let raw = dns_test_query(1)
+    let framed = dns_frame(raw)
+    let assert .Some(unframed) = dns_unframe(framed)
+    assert unframed == raw
+    for end in 0..framed.len() { assert dns_unframe(framed[..end]).is_none() }
+    framed.push(0)
+    assert dns_unframe(framed).is_none()
+    assert dns_frame(Vec.filled<u8>(65536, 0)).is_empty()
+}
+
+test "dns rejects truncated or ambiguous queries and pointer cycles" {
+    let msg = dns_test_edns(28)
+    for end in 0..msg.len() { assert dns_parse(msg[..end]).is_none() }
+    for at in [2u64, 4, 6, 8, 10, 12, 13, 28, 30, 39, 43] {
+        let bad = msg.clone()
+        bad[at] = 255
+        assert dns_parse(bad).is_none()
+    }
+    let raw = dns_test_query(1)
+    raw[13] = '.'
+    assert dns_parse(raw).is_none()
+    raw.put_u16_be(12, 0xc00c)
+    assert dns_parse(raw).is_none()
+    let assert .Some(q) = dns_parse(dns_test_query(1))
+    let response = dns_block(q, false)
+    for end in 0..response.len() { assert dns_answer(q, "", response[..end]).is_none() }
+    for offset in [0u16, 30, 31, 0x3fff] {
+        response.put_u16_be(30, 0xc000 | offset)
+        assert dns_answer(q, "", response).is_none()
+    }
+}
+
+test "dns arbitrary datagrams and mutated valid replies cannot trap" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(512)
+    if dns_parse(raw) is .Some(parsed) {
+        assert dns_forward(parsed, "") == raw
+    }
+    assert dns_frame(raw).is_empty() == (raw.len() < 12)
+    if raw.len() >= 12 {
+        let assert .Some(back) = dns_unframe(dns_frame(raw))
+        assert back == raw
+    }
+    let assert .Some(q) = dns_parse(dns_test_query(1))
+    let response = dns_block(q, false)
+    response[t.pick(response.len())] = t.pick(256).to_u8()
+    let _ = dns_answer(q, "", raw)
+    let _ = dns_answer(q, "", response)
+    let _ = dns_cached(response, q, seed.to_u32())
+    let _ = dns_ttl(raw)
+}
+
+test "dns generated hostnames round-trip with TCP, EDNS and mixed case" (seed: u64, mut t: std.Tape) {
+    let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let host = ""
+    for _ in 0..(t.pick(63) + 1) { host.push_byte(alphabet.byte(t.pick(alphabet.len())) & 127) }
+    host.push(".example")
+    let kind = t.draw<u16>()
+    let assert .Some(q) = dns_parse(dns_test_edns(kind))
+    let raw = dns_forward(q, host)
+    let assert .Some(parsed) = dns_parse(raw)
+    assert parsed.kind == kind
+    assert parsed.name == host
+    let framed = dns_frame(raw)
+    let assert .Some(back) = dns_unframe(framed)
+    assert back == raw
+    let mutated = raw.clone()
+    mutated[t.pick(raw.len())] = seed.to_u8()
+    let _ = dns_parse(mutated)
+}

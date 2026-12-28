@@ -1,0 +1,113 @@
+namespace hotspot
+
+test "policy normalizes DNS root dots, case, Unicode and ACE" {
+    assert domain_name("AbC.TeSt.") == "abc.test"
+    assert domain_name("Bücher。Example.") == "xn--bcher-kva.example"
+    assert domain_name("XN--BCHER-KVA.Example") == "xn--bcher-kva.example"
+    assert domain_name("_sip._tcp.example") == "_sip._tcp.example"
+    assert domain_name("ab--vendor.test") == "ab--vendor.test"
+    for bad in ["", ".", "..", "a..test", "q.test..", "-x.test", "x-.test", "x.-slug", "bad-.x", "bad!", " /", "x y", "abc#def", "a/b", "x:443", "*.test", "xn--.test", "x.y\t", "x.a@b"] {
+        assert domain_name(bad) == ""
+    }
+    let label = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeeeffffffffgggggggghhhhhhh"
+    assert label.len() == 63
+    assert domain_name("$label.test") == "$label.test"
+    assert domain_name("x$label.test") == ""
+    assert domain_name("$label.$label.$label.$label") == ""
+}
+
+test "policy domain list formats and source priority" {
+    let rules = Rules {}
+    let data = "# head\r\n[Adblock Plus]\n! version\n0.0.0.0\tX.test  alias.test\t# note\r\n::1\tz.test\n ||A.Example^ \nB.Example.\na.example\n@@||ok.test^\n||bad^extra\n||^\n*.wild.test\n###\nplain.invalid # comment\nhtml page\n.\nlocalhost\n192.0.2.1"
+    assert add_list(mut rules, "ad", false, data) == 6
+    assert add_list(mut rules, "extra", false, "x.test\nonly.x.test\nBücher.Example") == 3
+    assert add_list(mut rules, "empty", false, "# just a comment\n!!!") == 0
+    let d = DevicePolicy {}
+    for name in ["x.test", "alias.test", "sub.z.test", "x.a.example", "B.example.", "plain.invalid"] {
+        assert decide(rules, d, name).blocked
+        assert decide(rules, d, name).rule == "ad"
+    }
+    for name in ["more.only.X.test", "only.x.test.", "xn--bcher-kva.example", "BÜCHER.example"] {
+        assert decide(rules, d, name).rule == "extra"
+    }
+    for name in ["xx.test", "x.test.other", "wild.test", "ok.test", "example", "test"] {
+        assert !decide(rules, d, name).blocked
+    }
+}
+
+test "policy IP lists honor family, exact addresses and longest matching prefixes" {
+    let rules = Rules {}
+    assert add_list(mut rules, "network", true, "192.0.2.0/24\n2001:db8:1::/48\n") == 2
+    assert add_list(mut rules, "specific", true, "192.0.2.9\n 192.0.2.128/25 # range\r\n2001:db8:1::1\n2001:db8:2::/129\n192.0.2.3/33\ntrash.test\n") == 3
+    for ip in ["192.0.2.0", "192.0.2.8", "192.0.2.127", "2001:db8:1::2", "2001:db8:1:ffff::ffff"] {
+        assert ip_rule(rules, ip) == "network"
+    }
+    for ip in ["192.0.2.9", "192.0.2.128", "192.0.2.255", "2001:0DB8:0001:0:0:0:0:1"] {
+        assert ip_rule(rules, ip) == "specific"
+    }
+    for ip in ["", "not.example", "198.51.100.1", "2001:db8:2::", "2001:db8::1"] {
+        assert ip_rule(rules, ip) == ""
+    }
+}
+
+test "policy explicit overrides are device-local, strict modes default to deny" {
+    let rules = Rules {}
+    assert add_list(mut rules, "test", false, "a.test") == 1
+    let strict = DevicePolicy { mode: "strict", allow: ["Ok.A.Test.", "google.com"], deny: ["a.test"] }
+    let normal = DevicePolicy { deny: ["select.test"] }
+    assert decide(rules, strict, "sub.ok.a.test").explicitly_allowed
+    assert !decide(rules, strict, "sub.ok.a.test").blocked
+    assert decide(rules, strict, "notok.a.test").rule == "deny"
+    assert decide(rules, normal, "sub.ok.a.test").rule == "test"
+    assert decide(rules, normal, "sub.select.test").rule == "deny"
+    assert decide(rules, strict, "safe.test").blocked
+    assert !decide(rules, normal, "safe.test").blocked
+    assert decide(rules, strict, "www.google.com").target == "forcesafesearch.google.com"
+    assert decide(rules, strict, "bing.com").blocked
+    assert decide(rules, DevicePolicy { mode: "unknown" }, "unlisted.test").blocked
+    assert decide(rules, normal, "malformed..name").blocked
+    let off = DevicePolicy { mode: "off", deny: ["a.test"] }
+    assert !decide(rules, off, "bad.a.test").blocked
+    assert !decide(rules, off, "use-application-dns.net").blocked
+    assert decide(rules, off, "bing.com").target == ""
+    let d = DevicePolicy { allow: ["use-application-dns.net"] }
+    assert decide(rules, d, "USE-APPLICATION-DNS.NET.").rule == "canary"
+    assert decide(rules, d, "USE-APPLICATION-DNS.NET.").blocked
+}
+
+test "policy forces SafeSearch only at search endpoints" {
+    let r = Rules {}
+    let d = DevicePolicy {}
+    for host in ["www.Google.com.", "google.co.uk", "www.google.com.au", "images.google.de", "google.com", "google.cat"] {
+        assert decide(r, d, host).target == "forcesafesearch.google.com"
+    }
+    for host in ["youtube.com", "www.youtube.com", "m.youtube.com", "youtubei.googleapis.com", "youtube.googleapis.com", "www.youtube-nocookie.com"] {
+        assert decide(r, d, host).target == "restrict.youtube.com"
+    }
+    for host in ["www.bing.com", "bing.com", "edgeservices.bing.com"] {
+        assert decide(r, d, host).target == "strict.bing.com"
+    }
+    for host in ["duckduckgo.com", "www.duckduckgo.com", "html.duckduckgo.com"] {
+        assert decide(r, d, host).target == "safe.duckduckgo.com"
+    }
+    for host in ["forcesafesearch.google.com", "restrict.youtube.com", "strict.bing.com", "safe.duckduckgo.com", "mail.google.com", "www.google.test", "google.com.evil.test", "fakegoogle.com", "bing.com.other", "www.youtube.com.example"] {
+        assert decide(r, d, host).target == ""
+    }
+}
+
+test "policy random domain suffixes match labels only and exceptions stay local" (seed: u64, mut t: std.Tape) {
+    let root = "n${t.pick(100000)}-$seed.test"
+    let prefix = "s${t.pick(10000)}"
+    let sub = "$prefix.$root"
+    let rules = Rules {}
+    assert add_list(mut rules, "block", false, "||$root^") == 1
+    let ordinary = DevicePolicy {}
+    let exception = DevicePolicy { allow: ["$sub."], deny: [root.clone()] }
+    let fqdn = std.text.ascii_upper_str("a.$sub.")
+    assert decide(rules, ordinary, fqdn).blocked
+    assert !decide(rules, ordinary, "$prefix$root").blocked
+    assert !decide(rules, ordinary, "$root.$prefix").blocked
+    assert !decide(rules, exception, fqdn).blocked
+    assert decide(rules, exception, root).blocked
+    assert decide(rules, ordinary, fqdn).blocked
+}

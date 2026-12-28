@@ -1,0 +1,25 @@
+namespace hotspot
+
+priv extern service Divert {
+    fn rss() -> u64 = "pc_rss"
+    fn pid() -> u32 = "pc_pid"
+    fn watch() -> i32 = "pc_watch"
+    fn open(dry: i32, network: std.ffi.CStr, forward: std.ffi.CStr) -> u32 = "pc_open"
+    fn close() = "pc_close"
+    fn receive(mut packet: [u8], mut index: u32, mut layer: u32) -> i32 = "pc_recv"
+    fn send(mut packet: [u8], reply: i32) -> i32 = "pc_send"
+}
+
+priv fn open_driver(indices: Vec<u32>, dry: i32) -> u32 needs { Divert } {
+    // Capture local ICS traffic and request pre-translation client addresses
+    // on FORWARD as well. Restrict IPv6 to Wi-Fi Direct adapters.
+    let filter = "(ip.SrcAddr >= 192.168.137.2 and ip.SrcAddr <= 192.168.137.254)"
+    for i in indices {
+        if i > 0 { filter.push(" or (ipv6 and ifIdx == $i)") }
+    }
+    provide { std.mem.Arena } {
+        let network = std.ffi.CStr.from_str("inbound and ($filter)") ?? return 13
+        let forward = std.ffi.CStr.from_str(filter) ?? return 13
+        Divert.open(dry, network, forward)
+    }
+}

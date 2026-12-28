@@ -1,0 +1,80 @@
+namespace hotspot
+
+test "resolver attempts both family endpoints and fails closed on timeout" {
+    provide { std.tasks.PoolTasks, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let assert .Some(q) = dns_parse(dns_test_query(1))
+        let cache = Resolver {}
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { connect_timeout_one_in: 1 })
+        let out = resolve(mut cache, q, "")
+        assert out == dns_fail(q)
+        assert std.sys.Clock.now() == 1_400_000_000
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        assert cache.entries.is_empty()
+    }
+}
+
+test "resolver cached answers expire and are isolated by SafeSearch target and question" {
+    provide { std.tasks.PoolTasks, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let assert .Some(q) = dns_parse(dns_test_query(1))
+        let assert .Some(aaaa) = dns_parse(dns_test_query(28))
+        let assert .Some(opt) = dns_parse(dns_test_edns(1))
+        let cache = Resolver {}
+        let answer = dns_block(q, false)
+        resolver_store(mut cache, q, "safe.example", 0, answer)
+        assert resolver_get(cache, q, "", 0).is_none()
+        assert resolver_get(cache, aaaa, "safe.example", 0).is_none()
+        assert resolver_get(cache, opt, "safe.example", 0).is_none()
+        std.sim.ClockCtrl.advance(2_000_000_000)
+        let hit = resolve(mut cache, q, "safe.example")
+        assert dns_ttl(hit) == 28
+        assert resolver_get(cache, q, "safe.example", 30_000_000_000).is_none()
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "resolver bounds wire cache and evicts oldest first" {
+    let assert .Some(q) = dns_parse(dns_test_query(1))
+    let cache = Resolver {}
+    resolver_store(mut cache, q, "", 0, dns_fail(q))
+    resolver_store(mut cache, q, "", 0, Vec.filled<u8>(DNS_CACHE_BYTES + 1, 0))
+    assert cache.entries.is_empty()
+    let answer = dns_block(q, false)
+    for i in 0..=DNS_CACHE_SLOTS {
+        resolver_store(mut cache, q, "host$i.example", 0, answer)
+    }
+    assert cache.entries.len() == DNS_CACHE_SLOTS
+    assert resolver_get(cache, q, "host0.example", 0).is_none()
+    assert resolver_get(cache, q, "host1.example", 0).is_some()
+    assert resolver_get(cache, q, "host$DNS_CACHE_SLOTS.example", 0).is_some()
+}
+
+test "resolver TCP exchange sends a framed query and rejects premature EOF" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let raw = dns_test_query(1)
+        let assert .Some(q) = dns_parse(raw)
+        let query = dns_frame(raw)
+        let answer = dns_block(q, false)
+        let response = dns_frame(answer)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        for length in [0u64, 1, 2, response.len() - 1, response.len()] {
+            let client = std.sys.Net.connect(address, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            let server = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move server)
+            std.sys.Net.send(server, response[..length])?
+            std.sys.Net.shutdown_write(server)?
+            let result = resolver_exchange(client, query)?
+            if length == response.len() {
+                let assert .Some(complete) = result
+                assert complete == answer
+            } else {
+                assert result.is_none()
+            }
+            let got = std.bytes.Bytes.new()
+            assert resolver_read(server, mut got, query.len())?
+            assert got.view_of().eq(query)
+        }
+    }
+}

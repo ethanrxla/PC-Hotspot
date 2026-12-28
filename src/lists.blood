@@ -1,0 +1,198 @@
+namespace hotspot
+
+pub struct Lists {
+    rules: Rules = Rules {}
+    doh: Rules = Rules {}
+}
+
+priv struct Feed {
+    name: str
+    url: str
+    minimum: u64
+    ip: bool = false
+    adblock: bool = false
+}
+
+@derive(std.Json)
+priv struct FeedStatus {
+    name: str
+    url: str
+    count: u64 = 0
+    updated: u64 = 0
+    bytes: u64 = 0
+    error: str = ""
+}
+
+priv const MAX_FEED: u64 = 33_554_432
+priv const MAX_HEADER: u64 = 1024
+
+priv fn feeds() -> Vec<Feed> {
+    let gh = "https://raw.githubusercontent.com"
+    let hz = "$gh/hagezi/dns-blocklists/main"
+    let x4 = "$gh/X4BNet/lists_vpn/main/output"
+    // The combined StevenBlack alternate also blocks ads and unrelated
+    // categories. Consume only its underlying porn extension files.
+    let sb = "$gh/StevenBlack/hosts/master/extensions/porn"
+    [
+        Feed { name: "hagezi-nsfw", url: "$hz/adblock/nsfw.txt", minimum: 100000, adblock: true },
+        Feed { name: "oisd-nsfw", url: "https://nsfw.oisd.nl/", minimum: 100000, adblock: true },
+        Feed { name: "hagezi-bypass", url: "$hz/adblock/doh-vpn-proxy-bypass.txt", minimum: 5000, adblock: true },
+        Feed { name: "stevenblack-bigdargon", url: "$sb/bigdargon/hosts", minimum: 500 },
+        Feed { name: "stevenblack-brijrajparmar27", url: "$sb/brijrajparmar27/hosts", minimum: 50 },
+        Feed { name: "stevenblack-clefspeare13", url: "$sb/clefspeare13/hosts", minimum: 5000 },
+        Feed { name: "stevenblack-sinfonietta", url: "$sb/sinfonietta/hosts", minimum: 10000 },
+        Feed { name: "stevenblack-sinfonietta-snuff", url: "$sb/sinfonietta-snuff/hosts", minimum: 5 },
+        Feed { name: "stevenblack-tiuxo", url: "$sb/tiuxo/hosts", minimum: 50 },
+        Feed { name: "x4b-datacenter", url: "$x4/datacenter/ipv4.txt", minimum: 10000, ip: true },
+        Feed { name: "x4b-vpn", url: "$x4/vpn/ipv4.txt", minimum: 3000, ip: true },
+        Feed { name: "tor-exits", url: "https://check.torproject.org/torbulkexitlist", minimum: 100, ip: true },
+        Feed { name: "hagezi-doh", url: "$hz/ips/doh.txt", minimum: 300, ip: true },
+    ]
+}
+
+// Fixed trusted URLs, no shell or curl config file. Capture raw bytes so a
+// partial transfer or a lossy UTF-8 conversion never becomes an active list.
+priv fn fetch_feed(feed: Feed, win: str) -> Option<str> needs { std.sys.Process } {
+    if !std.path.OsPath.from_str(win).is_absolute() || !feed.url.starts_with("https://") { return .None }
+    let curl = std.sys.command(std.path.join(win, "System32/curl.exe"))
+    curl.args = [
+        "--disable", "--fail", "--silent", "--location", "--max-redirs", "4",
+        "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "8",
+        "--max-time", "60", "--max-filesize", "$MAX_FEED",
+        "--write-out", "\n%{response_code}", "--url", feed.url.clone(),
+    ]
+    curl.timeout_ns = 65_000_000_000
+    let .Ok(result) = try std.sys.run_bytes(curl, MAX_FEED + 4) else { return .None }
+    if result.truncated || result.timed_out || result.status != .Code(0) { return .None }
+    let .Ok(body) = try std.text.from_utf8(result.stdout) else { return .None }
+    if !body.ends_with("\n200") { return .None }
+    .Some(body[..body.len() - 4].clone())
+}
+
+priv fn complete_adblock(text: str, accepted: u64) -> bool {
+    let total: u64 = 0
+    let declared: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        let start = pos
+        let end = std.bytes.next_line(text, mut pos)
+        if text[start..end].starts_with("||") {
+            if text.byte(end - 1) != '^' { return false }
+            total += 1
+        } else if text[start..end].starts_with("! Entries: ") || text[start..end].starts_with("! Number of entries: ") {
+            let colon = std.bytes.find_byte(text, start, end, ':')
+            declared = std.num.parse_u64(text[colon + 1..end].trim()) ?? 0
+        }
+    }
+    declared == total && total > 0 && accepted * 10 >= total * 9
+}
+
+priv fn feed_path(root: str, feed: Feed) -> str {
+    std.path.join(root, "${feed.name}.list")
+}
+
+// Header and payload are replaced as a single unit. lists.json is a
+// presentation snapshot only and never controls which files or URLs we use.
+priv fn parse_header(feed: Feed, prefix: [u8], size: u64) -> Option<FeedStatus> {
+    let end = std.bytes.find_byte(prefix, 0, prefix.len(), '\n')
+    if end >= prefix.len() || end >= MAX_HEADER || end >= size { return .None }
+    let .Ok(line) = try std.text.from_utf8_slice(prefix[..end]) else { return .None }
+    let .Ok(info) = try std.json.decode<FeedStatus>(line) else { return .None }
+    if info.name != feed.name || info.url != feed.url || info.updated == 0 ||
+        info.count < feed.minimum || info.count > MAX_FEED || info.bytes > MAX_FEED ||
+        info.bytes != size - end - 1 { return .None }
+    .Some(info)
+}
+
+priv fn cached_feed(root: str, feed: Feed) -> Option<FeedStatus> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(feed_path(root, feed), .ReadNonBlockNoFollow) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(size) = try std.sys.Fs.size(fd) else { return .None }
+    let buf = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_at(fd, 0, MAX_HEADER, mut buf)).is_err() { return .None }
+    parse_header(feed, buf, size)
+}
+
+priv fn load_feed(mut rules: Rules, root: str, feed: Feed) -> bool needs { std.sys.Fs } {
+    let path = feed_path(root, feed)
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FEED + MAX_HEADER) else { return false }
+    let .Some(info) = parse_header(feed, data, data.len()) else { return false }
+    let .Ok(text) = try data.to_str_range(data.len() - info.bytes, data.len()) else { return false }
+    add_list(mut rules, feed.name, feed.ip, text) == info.count
+}
+
+/// Never activate a partial set. Keep DoH separate because its IP rules apply
+/// only to port 443, even when one overlaps a broader VPN/datacenter route.
+pub fn read_lists(root: str) -> Option<Lists> needs { std.sys.Fs } {
+    let lists = Lists {}
+    for feed in feeds() {
+        if feed.name == "hagezi-doh" {
+            if !load_feed(mut lists.doh, root, feed) { return .None }
+        } else if !load_feed(mut lists.rules, root, feed) {
+            return .None
+        }
+    }
+    .Some(lists)
+}
+
+priv fn save_feed(root: str, feed: Feed, text: str, previous: u64, now: u64) -> Option<FeedStatus>
+    needs { std.sys.Fs } {
+    if now == 0 || text.is_empty() || text.len() > MAX_FEED { return .None }
+    let candidate = Rules {}
+    let count = add_list(mut candidate, feed.name, feed.ip, text)
+    // Reject broken conversions, suspicious size regressions, and incomplete
+    // final lines. OISD omits its final LF, so check adblock counts instead.
+    if count < feed.minimum || count * 5 < previous * 4 { return .None }
+    if feed.adblock {
+        if !complete_adblock(text, count) { return .None }
+    } else if !text.ends_with("\n") {
+        return .None
+    }
+    let info = FeedStatus { name: feed.name.clone(), url: feed.url.clone(), count, updated: now, bytes: text.len() }
+    let file = std.json.encode(info)
+    if file.len() >= MAX_HEADER { return .None }
+    file.push("\n")
+    file.push(text)
+    if (try std.sys.Fs.write_atomic(feed_path(root, feed), file)).is_err() { return .None }
+    .Some(info)
+}
+
+priv fn fresh_feed(info: FeedStatus, now: u64) -> bool {
+    info.updated > 0 && now >= info.updated && now - info.updated < 86_400
+}
+
+/// Periodic calls skip fresh sources. A failed refresh leaves the previous
+/// cache and success timestamp intact. Return true when a reload is useful.
+pub fn update_lists(root: str, force: bool, win: str) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if (try std.sys.Fs.make_dir_all(root)).is_err() { return false }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if now <= 0 { return false }
+    let statuses: Vec<FeedStatus> = []
+    let changed = false
+    let attempted = false
+    for feed in feeds() {
+        let info = cached_feed(root, feed) ?? FeedStatus { name: feed.name.clone(), url: feed.url.clone() }
+        if force || !fresh_feed(info, now.to_u64()) {
+            attempted = true
+            if fetch_feed(feed, win) is .Some(body) {
+                if save_feed(root, feed, body, info.count, now.to_u64()) is .Some(updated) {
+                    info = updated
+                    changed = true
+                } else {
+                    info.error = "Validation or write failed"
+                }
+            } else {
+                info.error = "Download failed"
+            }
+        }
+        statuses.push(move info)
+    }
+    let index = std.path.join(root, "lists.json")
+    if attempted || !(std.sys.Fs.exists(index) ?? false) {
+        // The self-contained cache is still valid if the dashboard index
+        // cannot be replaced. The next update can reconstruct it.
+        if (try std.sys.Fs.write_atomic(index, std.json.encode(statuses))).is_err() { return changed }
+    }
+    changed
+}

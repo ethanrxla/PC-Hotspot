@@ -1,0 +1,80 @@
+namespace hotspot
+
+priv fn example_feed() -> Feed {
+    Feed { name: "test-list", url: "https://example.test/hosts", minimum: 1 }
+}
+
+test "feed cache survives empty, malformed and suspiciously short refreshes" {
+    provide { std.sys.MemFs } {
+        let feed = example_feed()
+        let path = "/lists"
+        std.sys.Fs.make_dir_all(path)?
+        assert cached_feed(path, feed).is_none()
+        let body = "0.0.0.0 alpha.test\nbeta.test\n"
+        assert save_feed(path, feed, body, 0, 100).is_some()
+        assert save_feed(path, feed, "", 2, 200).is_none()
+        assert save_feed(path, feed, "<html>Error</html>\n", 2, 200).is_none()
+        assert save_feed(path, feed, "partial.test\n", 2, 200).is_none()
+        assert save_feed(path, feed, "a.test\nb.test", 2, 200).is_none()
+        let .Some(status) = cached_feed(path, feed) else { assert false; return }
+        assert status.count == 2 && status.updated == 100
+        assert status.bytes == body.len()
+        assert fresh_feed(status, 100)
+        assert fresh_feed(status, 86499)
+        assert !fresh_feed(status, 86500)
+        assert !fresh_feed(status, 99)
+        let rules = Rules {}
+        assert load_feed(mut rules, path, feed)
+        assert decide(rules, DevicePolicy {}, "sub.alpha.test").blocked
+        assert save_feed(path, feed, "c.test\nd.test\n", 2, 300).is_some()
+        let replaced = Rules {}
+        assert load_feed(mut replaced, path, feed)
+        assert !decide(replaced, DevicePolicy {}, "sub.alpha.test").blocked
+        assert decide(replaced, DevicePolicy {}, "c.test").blocked
+    }
+}
+
+test "feed cache rejects partial or mismatched records and missing sources" {
+    provide { std.sys.MemFs } {
+        let feed = example_feed()
+        let path = "/lists"
+        std.sys.Fs.make_dir_all(path)?
+        assert read_lists(path).is_none()
+        assert save_feed(path, feed, "entry.test\n", 0, 100).is_some()
+        let changed = Feed { name: "test-list", url: "https://example.test/new", minimum: 1 }
+        assert cached_feed(path, changed).is_none()
+        let file = feed_path(path, feed)
+        let data = std.sys.Fs.read(file)?
+        std.sys.Fs.write_atomic(file, data[..data.len() - 1])?
+        assert cached_feed(path, feed).is_none()
+        let rules = Rules {}
+        assert !load_feed(mut rules, path, feed)
+        std.sys.Fs.write_atomic(file, "bad header\n")?
+        assert cached_feed(path, feed).is_none()
+        assert read_lists(path).is_none()
+    }
+}
+
+test "adblock list requires a complete published count and valid conversions" {
+    let a = "! Entries: 2\n||one.test^\n||two.test^"
+    let b = "! Number of entries: 2\r\n||one.test^\r\n||two.test^\r\n"
+    assert complete_adblock(a, 2)
+    assert complete_adblock(b, 2)
+    assert !complete_adblock(a, 1)
+    assert !complete_adblock("! Entries: 2\n||one.test^\n", 1)
+    assert !complete_adblock("! Entries: 2\n||one.test^\n||two.te", 2)
+    assert !complete_adblock("! Entries: 0\n", 0)
+}
+
+test "feed catalog uses unique HTTPS sources and positive acceptance floors" {
+    let all = feeds()
+    assert all.len() == 13
+    for i in 0..all.len() {
+        assert all[i].url.starts_with("https://")
+        assert all[i].minimum > 0
+        for j in 0..i {
+            assert all[i].name != all[j].name
+            assert all[i].url != all[j].url
+        }
+    }
+}
