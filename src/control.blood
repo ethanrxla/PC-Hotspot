@@ -113,11 +113,12 @@ priv fn append_event(root: str, event: Event) needs { std.sys.Fs } fails { std.s
 }
 
 priv fn rotate(root: str, day: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let days = preferences(root).days
     for entry in std.sys.Fs.list(root)? {
         let name = entry.name
         if name.starts_with("requests-") && name.ends_with(".jsonl") && name.len() > 15 {
             let date = std.num.parse_u64(name[9..name.len()-6]) ?? continue
-            if day >= 7 && date <= day - 7 { std.sys.Fs.remove("$root/$name")? }
+            if day >= days && date <= day - days { std.sys.Fs.remove("$root/$name")? }
         }
     }
 }
@@ -125,7 +126,7 @@ priv fn rotate(root: str, day: u64) needs { std.sys.Fs } fails { std.sys.IoError
 priv fn tail(root: str) -> Vec<Event> needs { std.sys.Fs, std.sys.Clock } {
     let day = seconds() / 86400
     let out: Vec<Event> = []
-    for ago in 0..7 {
+    for ago in 0..preferences(root).days {
         if ago > day { break }
         let text = std.sys.Fs.read_text("$root/requests-${day - ago}.jsonl") ?? continue
         let end = text.len()
@@ -161,8 +162,22 @@ priv fn authorized(headers: AdminHeaders, token: str) -> bool {
         !token.is_empty() && headers.auth == "Bearer $token"
 }
 
-priv layer Control(root: str, token: str): http.App needs { std.sys.Fs, std.sys.Clock } {
+priv layer Control(root: str, token: str, win: str): http.App needs { Protection, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/dashboard", 9)?
+        b.add(.Post, "/api/preferences", 10)?
+        b.add(.Post, "/api/custom", 11)?
+        b.add(.Post, "/api/wifi", 12)?
+        b.add(.Post, "/api/boot", 13)?
+        b.add(.Get, "/", 20)?
+        b.add(.Get, "/surface.wasm", 21)?
+        b.add(.Get, "/host.js", 22)?
+        b.add(.Get, "/window.js", 23)?
+        b.add(.Get, "/abi.js", 24)?
+        b.add(.Get, "/editor.js", 25)?
+        b.add(.Get, "/render.js", 26)?
+        b.add(.Get, "/trap.js", 27)?
+        b.add(.Get, "/bridge.js", 28)?
         b.add(.Get, "/api/status", 1)?
         b.add(.Get, "/api/devices", 2)?
         b.add(.Get, "/api/log", 3)?
@@ -174,6 +189,9 @@ priv layer Control(root: str, token: str): http.App needs { std.sys.Fs, std.sys.
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status == 200 && req.route_id >= 20 && req.route_id <= 28 && (req.header("host") ?? "") == "127.0.0.1:9090" {
+            return asset(req.route_id)
+        }
         if !authorized(AdminHeaders {
             host: req.header("host") ?? "",
             origin: req.header("origin") ?? "",
@@ -183,6 +201,8 @@ priv layer Control(root: str, token: str): http.App needs { std.sys.Fs, std.sys.
         }
         if http.unmatched_response(req) is .Some(r) { return r }
         match req.route_id {
+            9 => http.Response.json(200, dashboard(root)).with_header("Cache-Control", "no-store")
+            10 | 11 | 12 | 13 => settings(mut req, root, win)
             1 => http.Response.json(200, Overview {
                 status: read_json("$root/status.json", Status {}),
                 counters: read_json("$root/counters.json", Counters {})

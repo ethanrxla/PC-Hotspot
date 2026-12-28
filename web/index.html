@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>PC-Hotspot</title>
+<style>
+body{margin:0;background:#0d1117;color:#e6edf3;font:16px system-ui}
+#surface{width:100vw;height:100vh;min-width:940px}
+#login{margin:15vh auto;width:400px}#login input,#login button{padding:10px;background:#212933;color:white;border:1px solid #596878;border-radius:6px}
+#error{position:fixed;bottom:0;color:#ff8078}
+</style>
+<form id="login"><h1>PC-Hotspot</h1><p>Enter the local administrator token.</p>
+<input type="password" required autocomplete="off" aria-label="Administrator token"><button>Connect</button></form>
+<div id="surface" hidden data-capture-scroll="true"><canvas id="back"></canvas><canvas id="labels"></canvas><div id="access"></div></div>
+<pre id="error"></pre>
+<script type="module" src="bridge.js"></script>

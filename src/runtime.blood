@@ -30,6 +30,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
             if now != tick {
                 if tick == 0 || e.counters.day != now / 86400 { rotate(root, now / 86400)? }
                 if e.counters.day != now / 86400 { e.counters = Counters { day: now / 86400 } }
+                e.cache.alternate = preferences(root).alternate
                 tick = now
                 expire(mut e.streams, now)
                 if snapshots.try_recv() is .Ok(snapshot) { lists = snapshot }
@@ -57,7 +58,7 @@ priv fn shell_script(script: str) -> bool needs { std.sys.Env, std.sys.Process }
 }
 
 priv fn run_engine(root: str) -> u8
-    needs { Divert, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs,
+    needs { Protection, Divert, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs,
         std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
     if !shell_script("prepare-data") {
         std.sys.Stdio.eprintln("Cannot secure ProgramData. Run elevated from the installation or checkout root.")
@@ -77,7 +78,7 @@ priv fn run_engine(root: str) -> u8
     let snapshots = std.sync.Channel.new<Lists>(1)
     defer std.sync.Channel.release(move snapshots)
     scope {
-        let api = fork { run_api(listener, root, token) }
+        let api = fork { run_api(listener, root, token, win) }
         let updater = fork { refresh(root, snapshots, win) }
         let _ = capture(root, snapshots, indices) ?? false
         std.tasks.Task.cancel(move api)

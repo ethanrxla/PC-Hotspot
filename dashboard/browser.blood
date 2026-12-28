@@ -1,0 +1,153 @@
+namespace dashboard
+
+priv struct Browser { surface: ui.web.Surface<Msg>, state: State }
+
+@export("open_surface")
+pub fn open_surface(w: f32, h: f32, reduced: u32) -> u64 {
+    let b = Browser { surface: ui.web.Surface.open_with_capacity<Msg>(4096, w, h, reduced != 0), state: State {} }
+    std.hot.try_box_new(move b).ok() ?? 0
+}
+
+@export("close_surface")
+pub fn close_surface(id: u64) { let _ = std.hot.try_box_drop<Browser>(id) }
+
+@export("step_surface")
+pub fn step_surface(id: u64, ns: u64, kind: u32, mods: u32, x: i32, y: i32, mut out: [u32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let header = b.surface.step_with(mut b.state, ns, kind, mods, x, y, draw, on)
+    let _ = std.hot.try_box_put(id, move b)
+    ui.web.write_header(header, mut out)
+}
+
+@export("edit_surface")
+pub fn edit_surface(id: u64, field: u64, ns: u64, basis: u64, op: u32, anchor: u32, caret: u32, data: [u8]) -> bool {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return false }
+    let ok = b.surface.edit_with(mut b.state, field, ns, basis, op, anchor, caret, data, draw, on)
+    let _ = std.hot.try_box_put(id, move b)
+    ok
+}
+
+@export("dashboard_load")
+pub fn dashboard_load(id: u64, data: [u8], result: u32) {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return }
+    if result == 3 { b.state = demo() }
+    else {
+        receive(mut b.state, std.text.from_utf8_slice(data) ?? "")
+        if result == 1 { b.state.notice = "Accepted" }
+        if result == 2 { b.state.notice = "Request failed. Check input and admin access." }
+    }
+    b.surface.win.invalidate()
+    let _ = std.hot.try_box_put(id, move b)
+}
+
+@export("dashboard_take")
+pub fn dashboard_take(id: u64, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let n: u32 = 0
+    if b.state.pending is .Some(action) {
+        let raw = std.json.encode(action)
+        if raw.len() <= out.len() {
+            for i in 0..raw.len() { out[i] = raw.byte(i) }
+            n = raw.len().to_u32()
+        }
+        b.state.pending = .None
+    }
+    let _ = std.hot.try_box_put(id, move b)
+    n
+}
+
+@export("read_surface_quads")
+pub fn read_surface_quads(id: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_quads(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_tris")
+pub fn read_surface_tris(id: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_tris(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_icons")
+pub fn read_surface_icons(id: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_icons(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_runs")
+pub fn read_surface_runs(id: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_runs(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(id: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_glyphs(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_strokes")
+pub fn read_surface_strokes(id: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_strokes(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_images")
+pub fn read_surface_images(id: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_images(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_clips")
+pub fn read_surface_clips(id: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_clips(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_text")
+pub fn read_surface_text(id: u64, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_text(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_controls")
+pub fn read_surface_controls(id: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_controls(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_names")
+pub fn read_surface_names(id: u64, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_names(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}
+
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(id: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let count = b.surface.copy_surfaces(mut out)
+    let _ = std.hot.try_box_put(id, move b)
+    count
+}

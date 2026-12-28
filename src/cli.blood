@@ -1,10 +1,10 @@
 namespace hotspot
 
-priv fn run_api(listener: std.os.Fd, root: str, secret: str) -> bool
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+priv fn run_api(listener: std.os.Fd, root: str, secret: str, win: str) -> bool
+    needs { Protection, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     scope {
         let stop = std.tasks.scope_token()
-        provide { Control(root, secret) } {
+        provide { Control(root, secret, win) } {
             try {
                 http.serve_on(listener, http.ServeOptions { tick_ms: .Some(200) }, { _ =>
                     if stop.is_cancelled() { .Stop } else { .Continue }

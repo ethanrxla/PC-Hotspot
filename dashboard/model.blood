@@ -1,0 +1,148 @@
+namespace dashboard
+
+@derive(std.Json)
+priv struct Client { mac: str, ip: str, hostname: str, vendor: str, ipv6: Vec<str> = [] }
+@derive(std.Json)
+priv struct Status { hotspot: bool = false, ssid: str = "", clients: u64 = 0, reason: str = "", ifindex: u32 = 0 }
+@derive(std.Json)
+priv struct Policy { mode: str = "filtered", allow: Vec<str> = [], deny: Vec<str> = [] }
+@derive(std.Json)
+priv struct Profile { mac: str, policy: Policy }
+@derive(std.Json)
+priv struct Event { ts: u64, mac: str, ip: str, kind: str, name: str, blocked: bool, rule: str }
+@derive(std.Json)
+priv struct Feed { name: str, url: str, count: u64, updated: u64, bytes: u64 = 0, error: str = "" }
+@derive(std.Json)
+priv struct Preferences { days: u64 = 7, alternate: bool = false }
+@derive(std.Json)
+priv struct Snapshot {
+    status: Status = Status {}
+    blocked: u64 = 0
+    now: u64 = 0
+    clients: Vec<Client> = []
+    profiles: Vec<Profile> = []
+    events: Vec<Event> = []
+    feeds: Vec<Feed> = []
+    prefs: Preferences = Preferences {}
+}
+@derive(std.Json)
+priv struct Change { mac: str, value: str }
+@derive(std.Json)
+priv struct Credentials { ssid: str, password: str }
+@derive(std.Json)
+priv struct Action { path: str, body: str }
+
+priv struct State {
+    data: Snapshot = Snapshot {}
+    demo: bool = false
+    online: bool = false
+    page: str = "Overview"
+    mac: str = ""
+    filter: str = "All"
+    domain: str = ""
+    url: str = ""
+    ssid: str = ""
+    password: str = ""
+    days: str = "7"
+    alternate: bool = false
+    notice: str = ""
+    pending: Option<Action> = .None
+    polling: bool = false
+}
+
+priv enum Msg {
+    Page(str), Select(str), Filter(str), Domain(str), Url(str), Ssid(str), Password(str), Days(str),
+    Alternate, Policy(str), Add, Refresh, Save, Wifi, Boot(bool), Tick
+}
+
+priv fn receive(mut s: State, raw: str) {
+    let .Ok(data) = try std.json.decode<Snapshot>(raw) else {
+        s.online = false
+        return
+    }
+    if !s.online {
+        s.days = "${data.prefs.days}"
+        s.alternate = data.prefs.alternate
+    }
+    s.data = data
+    s.online = true
+}
+
+priv fn queue(mut s: State, path: str, body: str) {
+    if s.demo { s.notice = "Demo only. Changes are disabled." }
+    else if s.pending.is_none() {
+        s.pending = .Some(Action { path: path.clone(), body: body.clone() })
+        s.notice = "Sending..."
+    }
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let tick = msg is .Tick
+    match move msg {
+        .Page(page) => {
+            s.page = page
+            s.password = ""
+            s.notice = ""
+        }
+        .Select(mac) => { s.mac = mac
+            s.domain = ""
+        }
+        .Filter(value) => s.filter = value
+        .Domain(value) => s.domain = value
+        .Url(value) => s.url = value
+        .Ssid(value) => s.ssid = value
+        .Password(value) => s.password = value
+        .Days(value) => s.days = value
+        .Alternate => s.alternate = !s.alternate
+        .Policy(value) => {
+            let custom = value == "allow" || value == "deny"
+            let body = std.json.encode(Change { mac: s.mac.clone(), value: if custom { s.domain.trim() } else { value.clone() } })
+            queue(mut s, if custom { value } else { "mode" }, body)
+        }
+        .Add => {
+            let body = std.json.encode(s.url.trim())
+            queue(mut s, "custom", body)
+        }
+        .Refresh => queue(mut s, "lists/update", "")
+        .Save => {
+            let days = std.num.parse_u64(s.days) ?? 0
+            let body = std.json.encode(Preferences { days, alternate: s.alternate })
+            if days == 0 || days > 30 { s.notice = "Choose 1 to 30 days." }
+            else { queue(mut s, "preferences", body) }
+        }
+        .Wifi => {
+            let body = std.json.encode(Credentials { ssid: s.ssid.clone(), password: s.password.clone() })
+            s.password = ""
+            queue(mut s, "wifi", body)
+        }
+        .Boot(enabled) => queue(mut s, "boot", std.json.encode(enabled))
+        .Tick => ()
+    }
+    if !s.demo && (tick || !s.polling) {
+        s.polling = true
+        cmds.after(std.time.millis(3000), .Tick)
+    }
+    move cmds
+}
+
+priv fn demo() -> State {
+    let mac = "02:00:00:00:00:01"
+    let ip = "192.0.2.10"
+    let data = Snapshot {
+        status: Status { hotspot: true, ssid: "Demo network", clients: 2 }
+        blocked: 37, now: 86400
+        clients: [
+            Client { hostname: "Studio tablet", vendor: "Example", mac: mac.clone(), ip: ip.clone() },
+            Client { hostname: "Guest laptop", vendor: "Example", mac: "02:00:00:00:00:02", ip: "192.0.2.11" }
+        ]
+        feeds: [Feed { name: "Demo domains", url: "https://example.org/list", updated: 79200, count: 184320 }]
+    }
+    for i in 0..6 {
+        let deny = i % 3 == 1
+        data.events.push(Event { ts: 86399 - i * 17, mac: mac.clone(), ip: ip.clone(), blocked: deny,
+            kind: if i % 2 == 0 { "DNS" } else { "SNI" },
+            name: if deny { "blocked.example" } else { "news.example" },
+            rule: if deny { "Demo domains" } else { "Default" } })
+    }
+    State { demo: true, online: true, data, mac }
+}

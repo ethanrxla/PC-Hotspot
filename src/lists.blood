@@ -125,7 +125,8 @@ priv fn load_feed(mut rules: Rules, root: str, feed: Feed) -> bool needs { std.s
 /// only to port 443, even when one overlaps a broader VPN/datacenter route.
 pub fn read_lists(root: str) -> Option<Lists> needs { std.sys.Fs } {
     let lists = Lists {}
-    for feed in feeds() {
+    for feed in configured_feeds(root) {
+        if feed.name.starts_with("custom-") && cached_feed(root, feed).is_none() { continue }
         if feed.name == "hagezi-doh" {
             if !load_feed(mut lists.doh, root, feed) { return .None }
         } else if !load_feed(mut lists.rules, root, feed) {
@@ -171,7 +172,7 @@ pub fn update_lists(root: str, force: bool, win: str) -> bool
     let statuses: Vec<FeedStatus> = []
     let changed = false
     let attempted = false
-    for feed in feeds() {
+    for feed in configured_feeds(root) {
         let info = cached_feed(root, feed) ?? FeedStatus { name: feed.name.clone(), url: feed.url.clone() }
         if force || !fresh_feed(info, now.to_u64()) {
             attempted = true
