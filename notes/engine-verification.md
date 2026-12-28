@@ -16,10 +16,13 @@ Use a clean configuration with sharing off. The smoke test temporarily starts a 
 
 ## Second device checklist
 
-Join only the temporary network. Disable cellular fallback during the check. Use a domain from the adult feed for the blocked name. Query DNS only, without opening the site. On a Windows client run the following commands with the placeholder replaced.
+Join only the temporary network. Disable cellular fallback during the check. Use a domain from the adult feed for the blocked name. Query DNS only, without opening the site. Copy scripts/smoke-client.ps1 to the Windows client. Run it there with the placeholder replaced. The script checks the gateway and external resolver with normal DNS and forced TCP, including an allowed control lookup, blocked A and AAAA answers, the Google SafeSearch CNAME and the Firefox canary. Check for corresponding host events during each run. A canary result alone cannot verify Firefox secure DNS behavior.
+
+Run `.\tests\smoke-client.ps1` on the host for offline script tests. For manual diagnosis on the client, use the nslookup commands below.
 
 ```powershell
 $blocked = '<blocked-domain>'
+.\smoke-client.ps1 -Blocked $blocked
 nslookup -type=A $blocked
 nslookup -type=AAAA $blocked
 nslookup -type=A $blocked 8.8.8.8
