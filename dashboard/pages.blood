@@ -1,0 +1,625 @@
+namespace dashboard
+
+// Blood port of the original templates: index, devices, traffic, requests, network, settings,
+// portal and portal_done, plus the token sign-in screen.
+
+priv fn overview_page(s: State, mut v: ui.View<Msg>) {
+    let d = s.data
+    let st = d.status
+    v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        txt(mut v, "title", "Overview", 26.0, ui.FACE_BOLD, INK)
+        dot(mut v, "dot", if st.hotspot { SAFE } else { BLOOD })
+        txt(mut v, "ap", if st.hotspot { "AP active" } else { "AP down" }, 13.0, ui.FACE_REGULAR, MUTED)
+        v.space()
+        button(mut v, "restart", "\u{21BB}  Restart AP", 0, .Restart)
+    }
+    let ssid = if st.ssid.is_empty() { "\u{2014}" } else { st.ssid.clone() }
+    let band = if st.band.is_empty() { "band set by Windows" } else { st.band.clone() }
+    v.row("tiles", ui.Box { gap: 16.0 }) { mut v =>
+        tile(mut v, s.glass, "ssid", Tile { label: "SSID", value: ssid.clone(), sub: "Channel auto \u{00B7} $band", color: INK, size: 21.0 })
+        tile(mut v, s.glass, "devices", Tile { label: "CONNECTED DEVICES", value: "${d.clients.len()}", sub: "on $ssid", color: EMBER })
+        tile(mut v, s.glass, "rx", Tile { label: "TOTAL RX", value: fmt_bytes(st.rx), sub: "since last start", color: RX_INK })
+        tile(mut v, s.glass, "tx", Tile { label: "TOTAL TX", value: fmt_bytes(st.tx), sub: "since last start", color: TX_INK })
+    }
+    v.row("cards", ui.Box { gap: 16.0 }) { mut v =>
+        let cs = card_style(mut v, s.glass)
+        v.col("ap", ui.Box { style: cs, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+            card_head(mut v, "Access Point")
+            kv(mut v, 0, "Interface", if st.adapter.is_empty() { "\u{2014}" } else { st.adapter.clone() }, INK)
+            kv(mut v, 1, "SSID", ssid, INK)
+            kv(mut v, 2, "Backend", "Windows Mobile Hotspot", INK)
+            kv(mut v, 3, "Band", if st.band.is_empty() { "Set by Windows" } else { st.band.clone() }, INK)
+            kv(mut v, 4, "Channel", "Set by Windows", INK)
+            kv(mut v, 5, "Security", if st.security.is_empty() { "\u{2014}" } else { st.security.clone() }, INK)
+            kv(mut v, 6, "Country", "Set by Windows", INK)
+            kv(mut v, 7, "WiFi 6 (HE)", "\u{2014}", INK)
+            v.row("status", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                cell(mut v, "k", "Status", 140.0, 13.5, ui.FACE_REGULAR, MUTED)
+                dot(mut v, "dot", if st.hotspot { SAFE } else { BLOOD })
+                txt(mut v, "v", if st.hotspot { "Running" } else { "Stopped" }, 13.5, ui.FACE_MEDIUM, INK)
+            }
+        }
+        v.col("devices", ui.Box { style: cs, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+                txt(mut v, "title", "Connected Devices", 15.0, ui.FACE_SEMIBOLD, INK)
+                v.space()
+                button(mut v, "manage", "Manage", 0, .Page("Devices"))
+            }
+            divider(mut v, "rule")
+            if d.clients.is_empty() {
+                v.col("empty", ui.Box { align: .Center, pad: ui.Insets.all(40.0) }) { mut v =>
+                    txt(mut v, "t", "No devices connected", 14.0, ui.FACE_REGULAR, MUTED)
+                }
+            } else {
+                v.row("th", ui.Box { gap: 12.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+                    cell(mut v, "mac", "MAC", 170.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+                    cell(mut v, "ip", "IP", 112.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+                    cell(mut v, "sig", "SIGNAL", 56.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+                    cell(mut v, "rxtx", "RX / TX", 0.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+                }
+                let i: u64 = 0
+                for c in d.clients {
+                    divider(mut v, "r$i")
+                    let t = device_traffic(d, c.mac)
+                    v.row_ix(i, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
+                        v.col("mac", ui.Box { w: .Fixed(170.0), gap: 2.0 }) { mut v =>
+                            txt(mut v, "mac", c.mac, 12.5, ui.FACE_MONO, PINK)
+                            if !c.hostname.is_empty() { txt(mut v, "host", c.hostname, 12.0, ui.FACE_REGULAR, MUTED) }
+                        }
+                        cell(mut v, "ip", if c.ip.is_empty() { "\u{2014}" } else { c.ip.clone() }, 112.0, 13.5, ui.FACE_REGULAR, INK)
+                        cell(mut v, "sig", "\u{2014}", 56.0, 13.5, ui.FACE_REGULAR, MUTED)
+                        v.col("rxtx", ui.Box { gap: 2.0 }) { mut v =>
+                            txt(mut v, "rx", "\u{2193} \u{2014}", 12.0, ui.FACE_MEDIUM, RX_INK)
+                            txt(mut v, "tx", "\u{2191} ${fmt_bytes(t.up)}", 12.0, ui.FACE_MEDIUM, TX_INK)
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    txt(mut v, "foot", "Windows Mobile Hotspot does not report per-device signal or download bytes. Upload bytes are counted by the engine.", 12.0, ui.FACE_REGULAR, MUTED)
+}
+
+priv fn devices_page(s: State, mut v: ui.View<Msg>) {
+    let d = s.data
+    v.row("head", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+        txt(mut v, "title", "Connected Devices", 26.0, ui.FACE_BOLD, INK)
+        badge(mut v, "online", "${d.clients.len()} online", EMBER)
+        v.space()
+        button(mut v, "refresh", "\u{21BB}  Refresh", 0, .Refresh)
+    }
+    if d.clients.is_empty() {
+        let cs = card_style(mut v, s.glass)
+        v.col("empty", ui.Box { align: .Center, style: cs, pad: ui.Insets.all(48.0) }) { mut v =>
+            txt(mut v, "t", "No devices currently connected to ${if d.status.ssid.is_empty() { "the hotspot" } else { d.status.ssid.clone() }}.", 14.0, ui.FACE_REGULAR, MUTED)
+        }
+    }
+    let i: u64 = 0
+    for c in d.clients {
+        let p = profile(d, c.mac)
+        let t = device_traffic(d, c.mac)
+        let dr = draft(s, c.mac)
+        let mac = c.mac.clone()
+        let cs = card_style(mut v, s.glass)
+        v.col_ix(i, ui.Box { gap: 12.0, style: cs, pad: ui.Insets.xy(22.0, 16.0) }) { mut v =>
+            v.row("main", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+                v.col("who", ui.Box { w: .Fixed(200.0), gap: 3.0 }) { mut v =>
+                    txt(mut v, "name", if !p.alias.is_empty() { p.alias.clone() } else if !c.hostname.is_empty() { c.hostname.clone() } else { c.mac.clone() }, 15.0, ui.FACE_SEMIBOLD, INK)
+                    txt(mut v, "mac", c.mac, 12.0, ui.FACE_MONO, PINK)
+                    if !c.hostname.is_empty() && !p.alias.is_empty() { txt(mut v, "host", c.hostname, 12.0, ui.FACE_REGULAR, MUTED) }
+                    if !c.vendor.is_empty() { txt(mut v, "vendor", c.vendor, 12.0, ui.FACE_REGULAR, MUTED) }
+                }
+                v.col("net", ui.Box { w: .Fixed(150.0), gap: 3.0 }) { mut v =>
+                    caps(mut v, "l", "IP ADDRESS")
+                    txt(mut v, "ip", if c.ip.is_empty() { "\u{2014}" } else { c.ip.clone() }, 14.0, ui.FACE_SEMIBOLD, INK)
+                    txt(mut v, "sig", "\u{2014} dBm \u{00B7} ${if t.first == 0 { "\u{2014}" } else { fmt_dur(d.now - std.num.min(d.now, t.first)) }}", 12.0, ui.FACE_REGULAR, MUTED)
+                }
+                v.col("traffic", ui.Box { w: .Fixed(120.0), gap: 3.0 }) { mut v =>
+                    caps(mut v, "l", "TRAFFIC")
+                    txt(mut v, "rx", "\u{2193} \u{2014}", 12.5, ui.FACE_MEDIUM, RX_INK)
+                    txt(mut v, "tx", "\u{2191} ${fmt_bytes(t.up)}", 12.5, ui.FACE_MEDIUM, TX_INK)
+                }
+                v.col("routing", ui.Box { w: .Fixed(96.0), gap: 5.0 }) { mut v =>
+                    caps(mut v, "l", "ROUTING")
+                    badge(mut v, "b", "Normal", SAFE)
+                }
+                v.col("edit", ui.Box { gap: 6.0 }) { mut v =>
+                    caps(mut v, "l", "ALIAS")
+                    let fs = field_style(mut v, s.glass)
+                    let m = mac.clone()
+                    v.field("alias", "e.g. my-phone", dr.alias, ui.FieldSpec { style: fs }, |move x| .Alias(m.clone(), move x))
+                    caps(mut v, "r", "ROUTE VIA")
+                    v.row("route", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        for r in ["portal", "normal", "tor", "vpn"] {
+                            button(mut v, r, route_name(r), if dr.route == r { 2 } else { 3 }, .Route(mac.clone(), r.clone()))
+                        }
+                        v.space()
+                        button(mut v, "apply", "\u{2713} Apply", 1, .Apply(mac.clone()))
+                    }
+                }
+            }
+            divider(mut v, "rule")
+            v.row("filter", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                caps(mut v, "l", "FILTER")
+                for mode in ["filtered", "strict", "off"] {
+                    button(mut v, mode, mode, if p.policy.mode == mode { 2 } else { 3 }, .Mode(mac.clone(), mode.clone()))
+                }
+                cell(mut v, "lists", "Allowed: ${if p.policy.allow.is_empty() { "none" } else { std.text.join(p.policy.allow, ", ") }}     Denied: ${if p.policy.deny.is_empty() { "none" } else { std.text.join(p.policy.deny, ", ") }}", 0.0, 12.5, ui.FACE_REGULAR, MUTED)
+                button(mut v, "rules", if s.mac == mac { "Close" } else { "Edit rules" }, 0, .Edit(mac.clone()))
+            }
+            if s.mac == mac {
+                v.row("domain", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    let fs = field_style(mut v, s.glass)
+                    v.field("domain", "Domain, e.g. example.org", s.domain, ui.FieldSpec { style: fs }, |move x| .Domain(move x))
+                    button(mut v, "allow", "Allow", 0, .Allow)
+                    button(mut v, "deny", "Deny", 1, .Deny)
+                }
+            }
+        }
+        i += 1
+    }
+    let cs = card_style(mut v, s.glass)
+    v.col("modes", ui.Box { style: cs, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v =>
+        card_head(mut v, "Routing Modes")
+        let names = ["portal", "normal", "tor", "vpn"]
+        let text = [
+            "Redirect HTTP to the route chooser so the device can pick Direct, VPN, or Tor.",
+            "Direct NAT through your Ethernet uplink. Full speed, no anonymization.",
+            "All TCP traffic routed through Tor. Arrives with Job C.",
+            "Route through a WireGuard tunnel. Arrives with Job C."
+        ]
+        for row in 0..2 {
+            v.row_ix(row, ui.Box { gap: 20.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                for k in 0..2 {
+                    let n = row * 2 + k
+                    v.row_ix(n, ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("b", ui.Box { w: .Fixed(72.0) }) { mut v => badge(mut v, "b", route_name(names[n]), route_color(names[n])) }
+                        cell(mut v, "t", text[n], 0.0, 12.5, ui.FACE_REGULAR, MUTED)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn traffic_page(s: State, mut v: ui.View<Msg>) {
+    let d = s.data
+    let ser = series(d.traffic)
+    v.row("head", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+        txt(mut v, "title", "Live Traffic", 26.0, ui.FACE_BOLD, INK)
+        txt(mut v, "sub", "Updates every 2 seconds", 13.0, ui.FACE_REGULAR, MUTED)
+        v.space()
+        dot(mut v, "dot", if s.online { SAFE } else { BLOOD })
+        txt(mut v, "live", if s.online { "live" } else { "error" }, 13.0, ui.FACE_REGULAR, MUTED)
+    }
+    let cs = card_style(mut v, s.glass)
+    v.col("chartcard", ui.Box { style: cs }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 18.0, pad: ui.Insets.xy(20.0, 14.0) }) { mut v =>
+            txt(mut v, "title", "Throughput (bytes/sec)", 15.0, ui.FACE_SEMIBOLD, INK)
+            v.space()
+            txt(mut v, "rx", "\u{2501} RX (download)", 12.5, ui.FACE_MEDIUM, RX_INK)
+            txt(mut v, "tx", "\u{2501} TX (upload)", 12.5, ui.FACE_MEDIUM, TX_INK)
+        }
+        divider(mut v, "rule")
+        v.row("plot", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, top: 16.0, right: 20.0, bottom: 18.0 } }) { mut v =>
+            v.col("axis", ui.Box { w: .Fixed(76.0), h: .Fixed(250.0), justify: .SpaceBetween }) { mut v =>
+                for k in 0..5 {
+                    cell(mut v, "y$k", fmt_rate(ser.top * (4 - k).to_f32() / 4.0), 76.0, 11.5, ui.FACE_REGULAR, MUTED)
+                }
+            }
+            if s.glass { v.surface("chart", 1, .Fill, .Fixed(250.0)) }
+            else {
+                let w = std.num.max(200.0, v.vp().w - 232.0 - 64.0 - 2.0 - 36.0 - 88.0)
+                v.canvas_static("chart", ui.Size { w, h: 250.0 }, |mut c| paint_chart(mut c, ser, w, 250.0))
+            }
+        }
+    }
+    v.col("devices", ui.Box { style: cs, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+        card_head(mut v, "Per-Device Traffic")
+        v.row("th", ui.Box { gap: 12.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+            cell(mut v, "dev", "DEVICE", 0.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "ip", "IP", 150.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "route", "ROUTE", 100.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "rx", "TOTAL RX", 120.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "tx", "TOTAL TX", 120.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "sig", "SIGNAL", 56.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+        }
+        if d.clients.is_empty() {
+            v.row("empty", ui.Box { justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+                txt(mut v, "t", "No devices connected", 13.5, ui.FACE_REGULAR, MUTED)
+            }
+        }
+        let i: u64 = 0
+        for c in d.clients {
+            divider(mut v, "r$i")
+            let t = device_traffic(d, c.mac)
+            v.row_ix(i, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
+                v.col("dev", ui.Box { gap: 2.0 }) { mut v =>
+                    txt(mut v, "name", device_name(d, c.mac), 13.5, ui.FACE_SEMIBOLD, INK)
+                    txt(mut v, "mac", c.mac, 11.5, ui.FACE_MONO, PINK)
+                }
+                cell(mut v, "ip", if c.ip.is_empty() { "\u{2014}" } else { c.ip.clone() }, 150.0, 13.5, ui.FACE_REGULAR, INK)
+                v.col("route", ui.Box { w: .Fixed(100.0) }) { mut v => badge(mut v, "b", "normal", SAFE) }
+                cell(mut v, "rx", "\u{2014}", 120.0, 13.5, ui.FACE_MEDIUM, RX_INK)
+                cell(mut v, "tx", fmt_bytes(t.up), 120.0, 13.5, ui.FACE_MEDIUM, TX_INK)
+                cell(mut v, "sig", "\u{2014} dBm", 80.0, 13.5, ui.FACE_REGULAR, MUTED)
+            }
+            i += 1
+        }
+    }
+    v.row("totals", ui.Box { gap: 16.0 }) { mut v =>
+        tile(mut v, s.glass, "rx", Tile { label: "HOTSPOT RX TOTAL", value: fmt_bytes(d.status.rx), color: RX_INK, size: 26.0 })
+        tile(mut v, s.glass, "tx", Tile { label: "HOTSPOT TX TOTAL", value: fmt_bytes(d.status.tx), color: TX_INK, size: 26.0 })
+    }
+}
+
+priv fn requests_page(s: State, mut v: ui.View<Msg>) {
+    let d = s.data
+    let events = if s.paused { s.frozen.clone() } else { d.events.clone() }
+    let total: u64 = 0
+    let dns: u64 = 0
+    let https: u64 = 0
+    let http: u64 = 0
+    let blocked: u64 = 0
+    for e in events {
+        if s.cleared > 0 && e.ts <= s.cleared { continue }
+        total += 1
+        match kind_label(e.kind) {
+            "DNS" => dns += 1
+            "HTTPS" => https += 1
+            "HTTP" => http += 1
+            _ => ()
+        }
+        if e.blocked { blocked += 1 }
+    }
+    v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        page_head(mut v, "Network Requests", "DNS queries and HTTPS server names from hotspot clients, with filter decisions")
+        dot(mut v, "dot", if s.paused { GOLD } else if s.online { SAFE } else { BLOOD })
+        txt(mut v, "live", if s.paused { "paused" } else if s.online { "live" } else { "error" }, 13.0, ui.FACE_REGULAR, MUTED)
+        button(mut v, "pause", if s.paused { "\u{25B6}  Resume" } else { "\u{2016}  Pause" }, 0, .Pause)
+        button(mut v, "clear", "Clear", 0, .Clear)
+        // Claude analysis is Phase 2: shown, not wired.
+        let ph = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BTN, 0.5)), border_w: 1.0, border: .Some(ui.Color.from_rgb(EDGE, 0.7)), radius: 8.0 })
+        v.row("analyze", ui.Box { w: .Hug, style: ph, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
+            txt(mut v, "t", "Analyze with Claude \u{00B7} Phase 2", 13.0, ui.FACE_MEDIUM, 0x9a7d81)
+        }
+    }
+    v.row("tiles", ui.Box { gap: 16.0 }) { mut v =>
+        tile(mut v, s.glass, "total", Tile { label: "TOTAL EVENTS", value: "$total", color: INK })
+        tile(mut v, s.glass, "dns", Tile { label: "DNS QUERIES", value: "$dns", color: GOLD })
+        tile(mut v, s.glass, "https", Tile { label: "HTTPS", value: "$https", color: PINK })
+        tile(mut v, s.glass, "http", Tile { label: "HTTP", value: "$http", color: EMBER })
+        tile(mut v, s.glass, "blocked", Tile { label: "BLOCKED", value: "$blocked", color: BLOOD })
+    }
+    v.row("pills", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        for k in ["All", "DNS", "HTTPS", "HTTP", "IP"] { button(mut v, k, k, if s.kind == k { 2 } else { 3 }, .Kind(k.clone())) }
+        v.spacer("gap", .Fixed(14.0), .Fixed(1.0))
+        for r in ["All", "Allowed", "Blocked"] {
+            button(mut v, "r$r", if r == "All" { "All results" } else { r.clone() }, if s.result == r { 2 } else { 3 }, .Result(r.clone()))
+        }
+    }
+    let shown: u64 = 0
+    for e in events { if visible(s, e) { shown += 1 } }
+    v.row("clients", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        button(mut v, "all", "All Clients", if s.client.is_empty() { 2 } else { 3 }, .Client(""))
+        for c in d.clients {
+            button(mut v, c.mac, device_name(d, c.mac), if s.client == c.mac { 2 } else { 3 }, .Client(c.mac.clone()))
+        }
+        let fs = field_style(mut v, s.glass)
+        v.field("search", "Filter domain or IP\u{2026}", s.search, ui.FieldSpec { w: .Fixed(240.0), style: fs }, |move x| .Search(move x))
+        v.space()
+        txt(mut v, "count", "$shown shown", 12.5, ui.FACE_REGULAR, MUTED)
+    }
+    let cs = card_style(mut v, s.glass)
+    v.col("table", ui.Box { style: cs, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 } }) { mut v =>
+        v.row("th", ui.Box { gap: 12.0, pad: ui.Insets.xy(18.0, 11.0) }) { mut v =>
+            cell(mut v, "time", "TIME", 70.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "type", "TYPE", 64.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "client", "CLIENT", 150.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "target", "TARGET / DOMAIN", 0.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "detail", "DETAIL", 100.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "result", "RESULT", 80.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "rule", "LIST / RULE", 120.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "act", "", 72.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+        }
+        let n: u64 = 0
+        for e in events {
+            if !visible(s, e) { continue }
+            divider(mut v, "r$n")
+            let label = kind_label(e.kind)
+            v.row_ix(n, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(18.0, 7.0) }) { mut v =>
+                cell(mut v, "time", ago(d.now, e.ts), 70.0, 12.0, ui.FACE_REGULAR, MUTED)
+                v.col("type", ui.Box { w: .Fixed(64.0) }) { mut v => badge(mut v, "b", label, kind_color(label)) }
+                cell(mut v, "client", device_name(d, e.mac), 150.0, 13.0, ui.FACE_MEDIUM, INK)
+                cell(mut v, "target", if e.name.is_empty() { "(no server name)" } else { e.name.clone() }, 0.0, 13.0, ui.FACE_REGULAR, INK)
+                cell(mut v, "detail", kind_detail(e.kind), 100.0, 12.0, ui.FACE_REGULAR, MUTED)
+                v.col("result", ui.Box { w: .Fixed(80.0) }) { mut v =>
+                    if e.blocked { badge(mut v, "b", "Blocked", BLOOD) } else { badge(mut v, "b", "Allowed", SAFE) }
+                }
+                cell(mut v, "rule", e.rule, 120.0, 12.0, ui.FACE_MONO, if e.blocked { EMBER } else { MUTED })
+                v.col("act", ui.Box { w: .Fixed(72.0) }) { mut v =>
+                    if !e.mac.is_empty() && !e.name.is_empty() && e.kind != "transport" {
+                        if e.blocked { button(mut v, "a", "Allow", 3, .Unblock(e.mac.clone(), e.name.clone())) }
+                        else { button(mut v, "a", "Block", 3, .Block(e.mac.clone(), e.name.clone())) }
+                    }
+                }
+            }
+            n += 1
+            if n == 150 { break }
+        }
+        if n == 0 {
+            v.row("empty", ui.Box { justify: .Center, pad: ui.Insets.all(32.0) }) { mut v =>
+                txt(mut v, "t", "No matching requests", 13.5, ui.FACE_REGULAR, MUTED)
+            }
+        }
+    }
+    txt(mut v, "foot", "HTTPS content is end-to-end encrypted. This page shows DNS lookups, TLS server names and address-list blocks. Full URLs are never visible.", 12.0, ui.FACE_REGULAR, MUTED)
+}
+
+priv fn network_page(s: State, mut v: ui.View<Msg>) {
+    let d = s.data
+    let st = d.status
+    page_head(mut v, "Network Settings", "Changes update Windows Mobile Hotspot \u{2014} clients will briefly disconnect.")
+    v.row("cols", ui.Box { gap: 20.0 }) { mut v =>
+        let cs = card_style(mut v, s.glass)
+        v.col("left", ui.Box { gap: 20.0 }) { mut v =>
+            v.col("ap", ui.Box { style: cs }) { mut v =>
+                card_head(mut v, "Access Point Configuration")
+                v.col("form", ui.Box { gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                    let fs = field_style(mut v, s.glass)
+                    txt(mut v, "l1", "Network Name (SSID)", 13.0, ui.FACE_MEDIUM, MUTED)
+                    v.field("ssid", if st.ssid.is_empty() { "Network name" } else { st.ssid.clone() }, s.ssid, ui.FieldSpec { style: fs }, |move x| .Ssid(move x))
+                    txt(mut v, "h1", "Max 32 bytes. Visible to nearby devices.", 12.0, ui.FACE_REGULAR, MUTED)
+                    v.spacer("g1", .Fill, .Fixed(6.0))
+                    txt(mut v, "l2", "Passphrase", 13.0, ui.FACE_MEDIUM, MUTED)
+                    v.row("pass", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.field("password", "New passphrase", masked(s.password, s.password_shown), ui.FieldSpec { style: fs }, |move x| .Password(move x))
+                        button(mut v, "eye", if s.password_shown { "Hide" } else { "Show" }, 0, .ShowPassword)
+                    }
+                    txt(mut v, "h2", "8 to 63 printable characters. Stored with Windows DPAPI.", 12.0, ui.FACE_REGULAR, MUTED)
+                    v.spacer("g2", .Fill, .Fixed(6.0))
+                    txt(mut v, "l3", "Band and channel", 13.0, ui.FACE_MEDIUM, MUTED)
+                    readonly(mut v, "band", "${if st.band.is_empty() { "Auto" } else { st.band.clone() }} \u{00B7} channel chosen by Windows", s.glass)
+                    txt(mut v, "h3", "Windows Mobile Hotspot does not let apps set the channel.", 12.0, ui.FACE_REGULAR, MUTED)
+                    v.spacer("g3", .Fill, .Fixed(6.0))
+                    txt(mut v, "l4", "Security", 13.0, ui.FACE_MEDIUM, MUTED)
+                    readonly(mut v, "security", if st.security.is_empty() { "WPA2-Personal" } else { st.security.clone() }, s.glass)
+                    txt(mut v, "h4", "Windows Mobile Hotspot security.", 12.0, ui.FACE_REGULAR, MUTED)
+                    v.spacer("g4", .Fill, .Fixed(10.0))
+                    v.row("go", ui.Box {}) { mut v => button(mut v, "apply", "\u{2713}  Apply & Restart Hotspot", 1, .Wifi) }
+                }
+            }
+            v.col("lists", ui.Box { style: cs }) { mut v =>
+                v.row("head", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+                    txt(mut v, "title", "Filter Lists", 15.0, ui.FACE_SEMIBOLD, INK)
+                    v.space()
+                    button(mut v, "update", "\u{21BB}  Update now", 0, .UpdateLists)
+                }
+                divider(mut v, "rule")
+                v.row("add", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 12.0) }) { mut v =>
+                    let fs = field_style(mut v, s.glass)
+                    v.field("url", "https:// domain list URL", s.url, ui.FieldSpec { style: fs }, |move x| .Url(move x))
+                    button(mut v, "addlist", "Add list", 1, .AddList)
+                }
+                v.row("th", ui.Box { gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                    cell(mut v, "name", "LIST", 0.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+                    cell(mut v, "count", "ENTRIES", 90.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+                    cell(mut v, "updated", "UPDATED", 90.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+                    cell(mut v, "state", "STATUS", 70.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+                }
+                let i: u64 = 0
+                for f in d.feeds {
+                    divider(mut v, "r$i")
+                    let stale = f.updated == 0 || f.updated + 86400 <= d.now || !f.error.is_empty()
+                    v.row_ix(i, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                        v.col("name", ui.Box { gap: 2.0 }) { mut v =>
+                            txt(mut v, "n", f.name, 13.0, ui.FACE_SEMIBOLD, INK)
+                            if !f.error.is_empty() { txt(mut v, "e", f.error, 12.0, ui.FACE_REGULAR, EMBER) }
+                        }
+                        cell(mut v, "count", "${f.count}", 90.0, 13.0, ui.FACE_TABULAR_MONO, INK)
+                        cell(mut v, "updated", if f.updated == 0 { "never" } else { ago(d.now, f.updated) }, 90.0, 12.5, ui.FACE_REGULAR, MUTED)
+                        v.col("state", ui.Box { w: .Fixed(70.0) }) { mut v =>
+                            if stale { badge(mut v, "b", "stale", GOLD) } else { badge(mut v, "b", "fresh", SAFE) }
+                        }
+                    }
+                    i += 1
+                }
+                if d.feeds.is_empty() {
+                    v.row("empty", ui.Box { justify: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+                        txt(mut v, "t", "Waiting for the first feed download", 13.0, ui.FACE_REGULAR, MUTED)
+                    }
+                }
+                v.spacer("end", .Fill, .Fixed(8.0))
+            }
+        }
+        v.col("right", ui.Box { w: .Fixed(440.0), gap: 20.0 }) { mut v =>
+            v.col("config", ui.Box { style: cs, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+                v.row("head", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 14.0) }) { mut v =>
+                    txt(mut v, "title", "Current Config", 15.0, ui.FACE_SEMIBOLD, INK)
+                    v.space()
+                    txt(mut v, "checked", if s.demo { "demo" } else if s.online { "live" } else { "status unavailable" }, 12.0, ui.FACE_REGULAR, MUTED)
+                }
+                divider(mut v, "rule")
+                v.row("status", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                    cell(mut v, "k", "status", 140.0, 13.0, ui.FACE_REGULAR, MUTED)
+                    if st.hotspot { badge(mut v, "b", "active", SAFE) } else { badge(mut v, "b", "stopped", BLOOD) }
+                }
+                kv(mut v, 0, "connected_devices", "${st.clients}", INK)
+                kv(mut v, 1, "ssid", if st.ssid.is_empty() { "\u{2014}" } else { st.ssid.clone() }, PINK)
+                kv(mut v, 2, "band", if st.band.is_empty() { "\u{2014}" } else { st.band.clone() }, PINK)
+                kv(mut v, 3, "security", if st.security.is_empty() { "\u{2014}" } else { st.security.clone() }, PINK)
+                kv(mut v, 4, "adapter", if st.adapter.is_empty() { "\u{2014}" } else { st.adapter.clone() }, PINK)
+                kv(mut v, 5, "ifindex", "${st.ifindex}", PINK)
+                kv(mut v, 6, "backend", "WinRT tethering", PINK)
+                if !st.reason.is_empty() { kv(mut v, 7, "reason", st.reason, EMBER) }
+            }
+            v.col("quick", ui.Box { style: cs }) { mut v =>
+                card_head(mut v, "Quick Actions")
+                v.col("actions", ui.Box { gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                    wide_button(mut v, "restart", "\u{21BB}   Restart hotspot only", false, .Restart)
+                    wide_button(mut v, "traffic", "\u{223F}   View live traffic", false, .Page("Traffic"))
+                    wide_button(mut v, "devices", "\u{25AD}   Manage devices", false, .Page("Devices"))
+                }
+            }
+        }
+    }
+}
+
+priv fn routing_page(s: State, mut v: ui.View<Msg>) {
+    let ssid = if s.data.status.ssid.is_empty() { "the hotspot" } else { s.data.status.ssid.clone() }
+    page_head(mut v, "Routing Settings", "Global network behaviour for new devices.")
+    v.row("cols", ui.Box { gap: 20.0 }) { mut v =>
+        let cs = card_style(mut v, s.glass)
+        v.col("left", ui.Box { style: cs }) { mut v =>
+            card_head(mut v, "New Device Routing")
+            v.col("form", ui.Box { gap: 10.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                txt(mut v, "intro", "When a device joins $ssid for the first time, automatically:", 13.0, ui.FACE_REGULAR, MUTED)
+                let values = ["portal", "vpn", "tor", "normal"]
+                let titles = ["Show captive portal", "Auto-assign VPN", "Auto-assign Tor", "Direct (no routing)"]
+                let descs = [
+                    "Device sees a choice page to pick Normal / VPN / Tor before getting internet.",
+                    "All new devices are immediately routed through WireGuard.",
+                    "All new devices are immediately routed through Tor.",
+                    "New devices get plain internet access. No VPN or Tor."
+                ]
+                for i in 0..4 {
+                    let on = s.default_route == values[i]
+                    let rs = v.style(ui.Style {
+                        bg: .Some(tone(s.glass, WELL, 0.7)), hover_bg: .Some(ui.Color.from_rgb(BTN_HOT, 0.6)), radius: 10.0
+                        border_w: 1.0, border: .Some(rgb(if on { BLOOD } else { EDGE }))
+                    })
+                    v.row_ix(i, ui.Box { gap: 14.0, style: rs, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                        v.on_click(.DefaultRoute(values[i].clone()))
+                        radio(mut v, "radio", on)
+                        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+                            txt(mut v, "t", titles[i], 14.0, ui.FACE_SEMIBOLD, INK)
+                            txt(mut v, "d", descs[i], 12.5, ui.FACE_REGULAR, MUTED)
+                        }
+                    }
+                }
+                v.row("save", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    button(mut v, "save", "\u{2713}  Save", 1, .SaveRouting)
+                    if !s.route_note.is_empty() { txt(mut v, "note", s.route_note, 13.0, ui.FACE_MEDIUM, EMBER) }
+                }
+            }
+        }
+        v.col("right", ui.Box { gap: 20.0 }) { mut v =>
+            v.col("portal", ui.Box { style: cs }) { mut v =>
+                card_head(mut v, "Captive Portal")
+                v.col("body", ui.Box { gap: 10.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                    lines(mut v, "t", ["When \"Show captive portal\" is active, new devices are", "redirected to a branded choice screen at:"], 13.0, MUTED)
+                    txt(mut v, "url", "http://192.168.137.1:9090/portal", 13.5, ui.FACE_MONO, PINK)
+                    divider(mut v, "rule")
+                    lines(mut v, "t2", ["Supports iOS, Android and Windows detection. After choosing,", "the redirect is removed and the device gets internet.", "Serving the portal to hotspot clients arrives with Job C."], 13.0, MUTED)
+                }
+            }
+            v.col("test", ui.Box { style: cs }) { mut v =>
+                card_head(mut v, "Test Portal")
+                v.col("body", ui.Box { gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                    txt(mut v, "t", "Preview the portal page as a connected device would see it:", 13.0, ui.FACE_REGULAR, MUTED)
+                    wide_button(mut v, "preview", "\u{2197}   Open Portal Preview", false, .Preview)
+                }
+            }
+            v.col("tor", ui.Box { style: cs }) { mut v =>
+                card_head(mut v, "Tor Status")
+                v.col("body", ui.Box { gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                    wide_button(mut v, "check", "\u{21BB}   Check gateway Tor", false, .TorCheck)
+                    if !s.tor_note.is_empty() { txt(mut v, "note", s.tor_note, 13.0, ui.FACE_MEDIUM, EMBER) }
+                }
+            }
+        }
+    }
+}
+
+priv fn center_card(mut v: ui.View<Msg>, glass: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(tone(glass, CARD, 0.86)), radius: 16.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(EDGE, 0.95))
+        shadow_blur: 32.0, shadow_dy: 8.0, shadow_alpha: 0.4
+    })
+}
+
+priv fn login_page(s: State, mut v: ui.View<Msg>) {
+    let cs = center_card(mut v, s.glass)
+    v.col("login", ui.Box { w: .Fixed(420.0), gap: 12.0, style: cs, pad: ui.Insets.all(32.0) }) { mut v =>
+        v.row("brand", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            txt(mut v, "mark", "((\u{25CF}))", 16.0, ui.FACE_BOLD, BLOOD)
+            txt(mut v, "name", "PC-Hotspot", 24.0, ui.FACE_BOLD, INK)
+        }
+        txt(mut v, "lab", "Lab Network admin", 13.5, ui.FACE_MEDIUM, MUTED)
+        lines(mut v, "hint", ["Enter the local administrator token from", "%ProgramData%\\PC-Hotspot\\admin.token.", "It changes each time the engine starts."], 13.0, MUTED)
+        v.spacer("g", .Fill, .Fixed(4.0))
+        v.row("token", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let fs = field_style(mut v, s.glass)
+            v.field("token", "Administrator token", masked(s.token, s.token_shown), ui.FieldSpec { style: fs }, |move x| .Token(move x))
+            button(mut v, "eye", if s.token_shown { "Hide" } else { "Show" }, 0, .ShowToken)
+        }
+        wide_button(mut v, "connect", "Connect", true, .Login)
+        if !s.login_error.is_empty() { cell(mut v, "error", s.login_error, 0.0, 13.0, ui.FACE_MEDIUM, if s.login_error.ends_with("...") { MUTED } else { BLOOD }) }
+        divider(mut v, "rule")
+        txt(mut v, "demo", "Open /?demo for synthetic data.", 12.0, ui.FACE_REGULAR, MUTED)
+    }
+}
+
+priv struct Choice { value: str, title: str, desc: str }
+
+priv fn portal_option(s: State, mut v: ui.View<Msg>, ix: u64, c: Choice) {
+    let value = c.value.clone()
+    let on = s.choice == value
+    let st = v.style(ui.Style {
+        bg: .Some(if on { ui.Color.from_rgb(BTN_ON, 0.35) } else { tone(s.glass, WELL, 0.8) }), hover_bg: .Some(ui.Color.from_rgb(BTN_HOT, 0.55))
+        radius: 10.0, border_w: 1.0, border: .Some(rgb(if on { BLOOD } else { EDGE }))
+    })
+    v.col_ix(ix, ui.Box { gap: 4.0, style: st, pad: ui.Insets.xy(16.0, 13.0) }) { mut v =>
+        v.on_click(.Choose(value.clone()))
+        v.row("t", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            radio(mut v, "radio", on)
+            dot(mut v, "kind", route_color(value))
+            txt(mut v, "title", c.title, 14.5, ui.FACE_SEMIBOLD, INK)
+        }
+        v.row("d", ui.Box { pad: ui.Insets { left: 28.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            txt(mut v, "desc", c.desc, 12.5, ui.FACE_REGULAR, MUTED)
+        }
+    }
+}
+
+priv fn portal_page(s: State, mut v: ui.View<Msg>) {
+    let ssid = if s.data.status.ssid.is_empty() { "PC-Hotspot" } else { s.data.status.ssid.clone() }
+    let cs = center_card(mut v, s.glass)
+    v.col("portal", ui.Box { w: .Fixed(420.0), gap: 12.0, align: .Center, style: cs, pad: ui.Insets.all(32.0) }) { mut v =>
+        txt(mut v, "logo", "((\u{25CF}))", 28.0, ui.FACE_BOLD, BLOOD)
+        txt(mut v, "name", ssid, 22.0, ui.FACE_BOLD, INK)
+        txt(mut v, "sub", "Choose how your connection is routed", 13.5, ui.FACE_REGULAR, MUTED)
+        v.col("options", ui.Box { gap: 10.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+            portal_option(s, mut v, 0, Choice { value: "normal", title: "Direct \u{2014} No VPN", desc: "Connect directly to the internet. Fastest speed." })
+            if s.demo { portal_option(s, mut v, 1, Choice { value: "vpn", title: "WireGuard \u{2014} demo-us", desc: "All traffic encrypted through this WireGuard profile." }) }
+            else {
+                v.row("vpn", ui.Box { pad: ui.Insets.xy(16.0, 6.0) }) { mut v =>
+                    lines(mut v, "t", ["WireGuard profiles appear here once", "routing arrives with Job C."], 12.5, MUTED)
+                }
+            }
+            portal_option(s, mut v, 2, Choice { value: "tor", title: "Tor \u{2014} Anonymous", desc: "Maximum anonymity. Slower speeds. Exit nodes vary." })
+        }
+        wide_button(mut v, "connect", "Connect \u{2192}", true, .Connect)
+        if !s.notice.is_empty() { txt(mut v, "notice", s.notice, 13.0, ui.FACE_MEDIUM, EMBER) }
+        txt(mut v, "foot", "$ssid \u{00B7} You can change this later from the admin dashboard", 11.5, ui.FACE_REGULAR, MUTED)
+    }
+}
+
+priv fn done_page(s: State, mut v: ui.View<Msg>) {
+    let cs = center_card(mut v, s.glass)
+    let (title, text, label) = match s.choice {
+        "vpn" => ("Connected via VPN", "Your traffic is encrypted through WireGuard.", "WireGuard Active")
+        "tor" => ("Connected via Tor", "Your traffic is anonymized through the Tor network.", "Tor Active")
+        _ => ("Connected", "You're on a direct connection to the internet.", "Direct \u{2014} No VPN")
+    }
+    v.col("done", ui.Box { w: .Fixed(400.0), gap: 12.0, align: .Center, style: cs, pad: ui.Insets.all(36.0) }) { mut v =>
+        txt(mut v, "icon", "((\u{25CF}))", 30.0, ui.FACE_BOLD, route_color(s.choice))
+        txt(mut v, "title", title, 22.0, ui.FACE_BOLD, INK)
+        txt(mut v, "text", text, 13.5, ui.FACE_REGULAR, MUTED)
+        badge(mut v, "badge", label, route_color(s.choice))
+        v.spacer("g", .Fill, .Fixed(6.0))
+        txt(mut v, "hint", "Redirecting you to the internet in a moment\u{2026}", 12.0, ui.FACE_REGULAR, MUTED)
+        txt(mut v, "hint2", "You can change routing anytime from the admin dashboard.", 12.0, ui.FACE_REGULAR, MUTED)
+    }
+}

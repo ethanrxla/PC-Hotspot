@@ -14,6 +14,7 @@ priv struct Dashboard {
     events: Vec<Event>
     feeds: Vec<FeedStatus>
     prefs: Preferences
+    traffic: Traffic
 }
 
 priv fn preferences(root: str) -> Preferences needs { std.sys.Fs } {
@@ -31,7 +32,8 @@ priv fn dashboard(root: str) -> Dashboard needs { std.sys.Fs, std.sys.Clock } {
         profiles: profiles_at(root) ?? [],
         events: tail(root),
         feeds: read_json<Vec<FeedStatus>>("$root/lists.json", []),
-        prefs: preferences(root)
+        prefs: preferences(root),
+        traffic: read_json("$root/traffic.json", Traffic {})
     }
 }
 

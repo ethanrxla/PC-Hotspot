@@ -1,112 +1,156 @@
+// Host glue for the Blood dashboard. Blood (surface.wasm) owns every page, the request queue,
+// the GLSL, the background uniforms and the chart vertices. This file only moves bytes.
 import {drawQuads2d, labels} from './render.js'
 
-const demo = location.search === '?demo'
-const form = document.querySelector('#login')
-let token = ''
-async function open() {
-  form.remove()
-  document.querySelector('#surface').hidden = false
-  await import('./host.js')
-}
-if (demo) open()
-else form.onsubmit = async event => {
-  event.preventDefault()
-  token = form.querySelector('input').value.trim()
-  form.reset()
-  try {
-    if ((await request('status')).ok) return open()
-  } catch {}
-  form.querySelector('p').textContent = 'Connection failed. Check the engine and token.'
-}
-function request(path, body) {
-  return fetch('/api/' + path, {
-    method: body === undefined ? 'GET' : 'POST', body, cache: 'no-store', redirect: 'error',
-    headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'}
-  })
+const enc = new TextEncoder(), dec = new TextDecoder()
+const SCRATCH = 524288
+let wasm = null
+
+// Copies bytes into wasm memory for one call.
+function give(e, data, call) {
+  const size = Math.max(1, data.length), ptr = e.blood_alloc(size, 16)
+  try { new Uint8Array(e.memory.buffer, ptr, data.length).set(data); return call(ptr, data.length) }
+  finally { e.blood_free(ptr, size) }
 }
 
+// Lends Blood one reused output buffer and returns a copy of what it wrote. Reuse keeps wasm
+// memory from growing (and detaching the host's frame views) while a frame is being painted.
+function take(Type, call) {
+  const count = SCRATCH / Type.BYTES_PER_ELEMENT
+  const n = call(wasm.scratch, count)
+  return new Type(wasm.e.memory.buffer, wasm.scratch, n).slice()
+}
+
+// Called by window.js once the surface exists: pass the query, then run Blood's fetch queue.
 export function connect(e, handle, redraw) {
-  const encoder = new TextEncoder(), decoder = new TextDecoder()
-  function update(raw, result) {
-    const data = encoder.encode(raw)
-    const size = Math.max(1, data.length)
-    const ptr = e.blood_alloc(size, 16)
-    if (!ptr) throw Error('Dashboard allocation failed')
+  wasm = {e, handle, scratch: e.blood_alloc(SCRATCH, 16)}
+  give(e, enc.encode(location.search), (p, n) => e.dashboard_boot(handle, p, n))
+  redraw()
+  let busy = false
+  setInterval(async () => {
+    if (busy) return
+    const raw = take(Uint8Array, (p, n) => e.dashboard_take(handle, p, n))
+    if (!raw.length) return
+    busy = true
+    const r = JSON.parse(dec.decode(raw))
+    let status = 0, body = ''
     try {
-      new Uint8Array(e.memory.buffer, ptr, data.length).set(data)
-      e.dashboard_load(handle, ptr, data.length, result)
-    } finally { e.blood_free(ptr, size) }
+      const res = await fetch('/api/' + r.path, {
+        method: r.method, body: r.method === 'POST' ? r.body : undefined, cache: 'no-store', redirect: 'error',
+        headers: {Authorization: 'Bearer ' + r.token, 'Content-Type': 'application/json'}})
+      status = res.status
+      body = await res.text()
+    } catch {}
+    give(e, enc.encode(body), (p, n) => e.dashboard_load(handle, BigInt(r.id), status, p, n))
+    busy = false
     redraw()
-  }
-  if (demo) return update('', 3)
-  async function poll() {
-    const size = 65536
-    const ptr = e.blood_alloc(size, 16)
-    if (!ptr) throw Error('Dashboard allocation failed')
-    let action
-    try {
-      const n = e.dashboard_take(handle, ptr, size)
-      if (n) action = JSON.parse(decoder.decode(new Uint8Array(e.memory.buffer, ptr, n)))
-    } finally { e.blood_free(ptr, size) }
-    let raw = '', result = 0
-    try {
-      if (action) result = (await request(action.path, action.body)).ok ? 1 : 2
-      const response = await request('dashboard')
-      if (response.ok) raw = await response.text()
-    } catch { result = 2 }
-    update(raw, result)
-    setTimeout(poll, 2500)
-  }
-  poll()
+  }, 100)
 }
 
-// Rasterize the Blood shape and label planes separately, then composite in WebGL2.
+// WebGL2 renderer for pkg/ui/web/host.js: Blood background, Blood shape plane, Blood chart, Blood text plane.
 export async function renderer(back) {
-  const gl = back.getContext('webgl2', {alpha:false})
+  const gl = back.getContext('webgl2', {alpha: false})
   if (!gl) throw Error('WebGL2 required')
-  const program = gl.createProgram()
-  function shader(type, code) {
-    const s = gl.createShader(type)
-    gl.shaderSource(s, '#version 300 es\n' + code)
-    gl.compileShader(s)
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s))
-    gl.attachShader(program, s)
-    gl.deleteShader(s)
-  }
-  shader(gl.VERTEX_SHADER, `out vec2 uv;
-    void main(){
-      vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
-      uv=vec2(p.x,1.-p.y); gl_Position=vec4(p*2.-1.,0.,1.);
-    }`)
-  shader(gl.FRAGMENT_SHADER, `precision highp float;
-    in vec2 uv; uniform sampler2D shapes, ink; out vec4 color;
-    void main(){
-      vec4 t=texture(ink,uv);
-      color=vec4(mix(texture(shapes,uv).rgb,t.rgb,t.a),1.);
-    }`)
-  gl.linkProgram(program)
-  if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program))
-  gl.useProgram(program)
-  const planes = ['shapes','ink'].map((name,i)=>{
-    gl.activeTexture(gl.TEXTURE0+i)
-    gl.bindTexture(gl.TEXTURE_2D,gl.createTexture())
-    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR)
-    gl.uniform1i(gl.getUniformLocation(program,name),i)
-    return document.createElement('canvas').getContext('2d')
-  })
-  return ['WebGL2', (frame,w,h,scale)=>{
-    for (const ctx of planes) {
-      ctx.canvas.width=back.width=Math.round(w*scale)
-      ctx.canvas.height=back.height=Math.round(h*scale)
+  const planes = [0, 1].map(() => document.createElement('canvas').getContext('2d'))
+  const textures = planes.map(() => gl.createTexture())
+  const chartBuffer = gl.createBuffer(), chartVao = gl.createVertexArray()
+  let programs = null, chartCount = 0, chartDirty = false, chart = null, scale = 1, raf = 0
+
+  function compile(vertex, fragment) {
+    const p = gl.createProgram()
+    for (const [type, code] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+      const s = gl.createShader(type)
+      gl.shaderSource(s, code)
+      gl.compileShader(s)
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s))
+      gl.attachShader(p, s)
+      gl.deleteShader(s)
     }
-    drawQuads2d(planes[0],frame,w,h,scale)
-    labels(planes[1],frame.runs.map(r=>({...r,size:r.size*0.94})),w,h,scale)
-    planes.forEach((ctx,i)=>{
-      gl.activeTexture(gl.TEXTURE0+i)
-      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,ctx.canvas)
+    gl.linkProgram(p)
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p))
+    return p
+  }
+
+  function setup() {
+    const src = k => dec.decode(take(Uint8Array, (p, n) => wasm.e.dashboard_glsl(k, p, n)))
+    programs = {back: compile(src(0), src(1)), plane: compile(src(0), src(2)), chart: compile(src(3), src(4))}
+    gl.bindVertexArray(chartVao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, chartBuffer)
+    for (const [name, size, offset] of [['a_pos', 2, 0], ['a_col', 4, 8]]) {
+      const at = gl.getAttribLocation(programs.chart, name)
+      gl.enableVertexAttribArray(at)
+      gl.vertexAttribPointer(at, size, gl.FLOAT, false, 24, offset)
+    }
+    gl.bindVertexArray(null)
+  }
+
+  function plane(i) {
+    gl.useProgram(programs.plane)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, textures[i])
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+  }
+
+  function frame(now) {
+    raf = 0
+    if (!wasm) return
+    if (!programs) setup()
+    const {e, handle} = wasm
+    const u = take(Float32Array, (p, n) => e.dashboard_uniforms(handle, BigInt(Math.round(now * 1e6)), p, n))
+    gl.viewport(0, 0, back.width, back.height)
+    gl.disable(gl.BLEND)
+    gl.useProgram(programs.back)
+    gl.uniform2f(gl.getUniformLocation(programs.back, 'u_res'), back.width, back.height)
+    gl.uniform1f(gl.getUniformLocation(programs.back, 'u_time'), u[0])
+    gl.uniform1f(gl.getUniformLocation(programs.back, 'u_heat'), u[1])
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    plane(0)
+    if (chartDirty) {
+      chartDirty = false
+      const mesh = chart ? take(Float32Array, (p, n) => e.dashboard_chart(handle, chart.rect[2], chart.rect[3], p, n)) : []
+      gl.bindBuffer(gl.ARRAY_BUFFER, chartBuffer)
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mesh), gl.DYNAMIC_DRAW)
+      chartCount = mesh.length / 6
+    }
+    if (chart && chartCount) {
+      const [x, y, w, h] = chart.rect.map(v => Math.round(v * scale))
+      const [cx, cy, cw, ch] = chart.clip.map(v => Math.round(v * scale))
+      gl.enable(gl.SCISSOR_TEST)
+      gl.scissor(cx, back.height - cy - ch, Math.max(0, cw), Math.max(0, ch))
+      gl.viewport(x, back.height - y - h, w, h)
+      gl.useProgram(programs.chart)
+      gl.uniform2f(gl.getUniformLocation(programs.chart, 'u_size'), chart.rect[2], chart.rect[3])
+      gl.bindVertexArray(chartVao)
+      gl.drawArrays(gl.TRIANGLES, 0, chartCount)
+      gl.bindVertexArray(null)
+      gl.disable(gl.SCISSOR_TEST)
+      gl.viewport(0, 0, back.width, back.height)
+    }
+    plane(1)
+    if (u[2]) raf = requestAnimationFrame(frame)
+  }
+
+  function draw(f, w, h, s) {
+    scale = s
+    for (const ctx of planes) {
+      ctx.canvas.width = back.width = Math.round(w * s)
+      ctx.canvas.height = back.height = Math.round(h * s)
+    }
+    drawQuads2d(planes[0], f, w, h, s)
+    labels(planes[1], f.runs.map(r => ({...r, size: r.size * 0.94})), w, h, s)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+    planes.forEach((ctx, i) => {
+      gl.bindTexture(gl.TEXTURE_2D, textures[i])
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ctx.canvas)
     })
-    gl.viewport(0,0,back.width,back.height)
-    gl.drawArrays(gl.TRIANGLES,0,3)
+    chart = f.surfaces.find(x => x.visible && x.slotId === 1) ?? null
+    chartDirty = true
+    if (!raf) raf = requestAnimationFrame(frame)
     return true
-  }, ()=>gl.deleteProgram(program)]
+  }
+
+  return ['WebGL2', draw, () => { cancelAnimationFrame(raf); for (const p of Object.values(programs ?? {})) gl.deleteProgram(p) }]
 }

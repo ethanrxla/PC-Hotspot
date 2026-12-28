@@ -6,6 +6,7 @@ priv struct Engine {
     counters: Counters = Counters {}
     clients: Vec<Client> = []
     profiles: Vec<Profile> = []
+    traffic: Traffic = Traffic {}
 }
 
 priv fn identity(clients: Vec<Client>, ip: str) -> str {
@@ -71,6 +72,7 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
     let .Some(p) = packet(wire) else { return true }
     if layer == 1 { e.counters.forwarded += 1 }
     let mac = identity(e.clients, p.key.src)
+    count_upload(mut e.traffic, mac, wire.len())
     let device = profile_for(e.profiles, mac)
     match classify(p, device, lists.rules, lists.doh) {
         .Pass => return Divert.send(mut wire, 0) != 0

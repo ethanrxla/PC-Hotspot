@@ -90,6 +90,18 @@ function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
             $clients = @(Get-HotspotDevices $Manager $index $vendors)
             Write-HotspotJson $devices $clients
             Write-HotspotJson $status (Get-HotspotStatus $Manager $index '' $session.Ssid)
+            # The dashboard queues a restart (stop and start sharing) with a flag file.
+            $restart = Join-Path $Path 'restart'
+            if ([IO.File]::Exists($restart)) {
+                [IO.File]::Delete($restart)
+                $reason = 'Hotspot restart failed'
+                $session = Get-AccessPoint (Join-Path $Path 'access-point.dpapi')
+                Stop-MobileHotspot $Manager
+                Start-MobileHotspot $Manager $session
+                $index = 0
+                $waiting.Restart()
+                continue
+            }
             $reason = 'Engine stopped'
             if ($Engine.WaitForExit(2000)) { break }
         }

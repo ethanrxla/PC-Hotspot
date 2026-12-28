@@ -1,0 +1,115 @@
+namespace dashboard
+
+// WebGL2 programs for the browser host. Blood owns every shader and every uniform value;
+// web/bridge.js only compiles these strings and draws with the numbers Blood hands it.
+
+priv fn vec3(rgb: u32) -> str {
+    let r = ((rgb >> 16) & 255) * 1000 / 255
+    let g = ((rgb >> 8) & 255) * 1000 / 255
+    let b = (rgb & 255) * 1000 / 255
+    "vec3(${r}e-3,${g}e-3,${b}e-3)"
+}
+
+// Full-screen triangle shared by the background and the plane composite.
+priv const GL_SCREEN: str = """
+#version 300 es
+out vec2 uv;
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  uv = vec2(p.x, 1.0 - p.y);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+// Slow domain-warped flow with thin veins and a vignette. u_time stays fixed under reduced motion.
+priv fn gl_background() -> str {
+    let deep = vec3(VOID)
+    let flesh = vec3(0x3a0610)
+    let vein = vec3(0x9c0a22)
+    let glow = vec3(BLOOD)
+    """
+#version 300 es
+precision highp float;
+uniform vec2 u_res;
+uniform float u_time;
+uniform float u_heat;
+out vec4 o;
+float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+float fbm(vec2 p) {
+  float a = 0.5, s = 0.0;
+  for (int i = 0; i < 5; i++) { s += a * noise(p); p = p * 2.03 + vec2(1.7, 9.2); a *= 0.5; }
+  return s;
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_res;
+  vec2 p = (gl_FragCoord.xy - 0.5 * u_res) / u_res.y * 2.4;
+  float t = u_time;
+  vec2 q = vec2(fbm(p + vec2(0.0, t * 0.6)), fbm(p + vec2(5.2, 1.3) - t * 0.4));
+  vec2 r = vec2(fbm(p + 3.0 * q + vec2(1.7, 9.2) + t * 0.3), fbm(p + 3.0 * q + vec2(8.3, 2.8) - t * 0.25));
+  float f = fbm(p + 3.5 * r);
+  float ridge = pow(1.0 - abs(2.0 * fract(f * 3.0) - 1.0), 14.0);
+  vec3 col = mix(${deep}, ${flesh}, clamp(f * f * 1.5, 0.0, 1.0));
+  col += ${vein} * ridge * (0.30 + 0.25 * u_heat);
+  col += ${glow} * pow(clamp(r.x * r.y, 0.0, 1.0), 3.0) * 0.18;
+  float v = smoothstep(1.2, 0.2, length((uv - 0.5) * vec2(1.3, 1.0)));
+  col *= mix(0.30, 1.0, v);
+  o = vec4(col, 1.0);
+}
+"""
+}
+
+// Blood's shape and label planes arrive as premultiplied textures.
+priv const GL_PLANE: str = """
+#version 300 es
+precision highp float;
+in vec2 uv;
+uniform sampler2D plane;
+out vec4 o;
+void main() { o = texture(plane, uv); }
+"""
+
+priv const GL_CHART_VERTEX: str = """
+#version 300 es
+in vec2 a_pos;
+in vec4 a_col;
+uniform vec2 u_size;
+out vec4 c;
+void main() {
+  c = a_col;
+  vec2 p = a_pos / u_size * 2.0 - 1.0;
+  gl_Position = vec4(p.x, -p.y, 0.0, 1.0);
+}
+"""
+
+priv const GL_CHART: str = """
+#version 300 es
+precision highp float;
+in vec4 c;
+out vec4 o;
+void main() { o = vec4(c.rgb * c.a, c.a); }
+"""
+
+priv fn glsl(which: u32) -> str {
+    match which {
+        0 => GL_SCREEN
+        1 => gl_background()
+        2 => GL_PLANE
+        3 => GL_CHART_VERTEX
+        4 => GL_CHART
+        _ => ""
+    }
+}
+
+// Background uniforms: time in slow units (frozen under reduced motion) and traffic heat 0..1.
+priv fn uniforms(s: State, ns: u64) -> (f32, f32) {
+    let t = if s.reduced { 7.0 } else { ((ns / 1000000) % 4000000).to_f32() / 1000.0 * 0.045 + 7.0 }
+    let ser = series(s.data.traffic)
+    let n = ser.rx.len()
+    let heat = if n == 0 { 0.0 } else { std.num.clamp(ser.rx[n - 1] / ser.top, 0.0, 1.0) }
+    (t, heat)
+}

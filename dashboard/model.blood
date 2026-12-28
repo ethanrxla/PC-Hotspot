@@ -1,19 +1,37 @@
 namespace dashboard
 
+// Mirrors of the engine's /api/dashboard JSON (src/dashboard.blood, src/control.blood, src/traffic.blood).
 @derive(std.Json)
 priv struct Client { mac: str, ip: str, hostname: str, vendor: str, ipv6: Vec<str> = [] }
 @derive(std.Json)
-priv struct Status { hotspot: bool = false, ssid: str = "", clients: u64 = 0, reason: str = "", ifindex: u32 = 0 }
+priv struct Status {
+    hotspot: bool = false
+    ssid: str = ""
+    clients: u64 = 0
+    reason: str = ""
+    ifindex: u32 = 0
+    adapter: str = ""
+    band: str = ""
+    security: str = ""
+    rx: u64 = 0
+    tx: u64 = 0
+}
 @derive(std.Json)
 priv struct Policy { mode: str = "filtered", allow: Vec<str> = [], deny: Vec<str> = [] }
 @derive(std.Json)
-priv struct Profile { mac: str, policy: Policy }
+priv struct Profile { mac: str, policy: Policy = Policy {}, alias: str = "" }
 @derive(std.Json)
 priv struct Event { ts: u64, mac: str, ip: str, kind: str, name: str, blocked: bool, rule: str }
 @derive(std.Json)
 priv struct Feed { name: str, url: str, count: u64, updated: u64, bytes: u64 = 0, error: str = "" }
 @derive(std.Json, Copy)
 priv struct Preferences { days: u64 = 7, alternate: bool = false }
+@derive(std.Json, Copy)
+priv struct Sample { ts: u64, rx: u64, tx: u64 }
+@derive(std.Json)
+priv struct DeviceTraffic { mac: str, up: u64 = 0, first: u64 = 0 }
+@derive(std.Json)
+priv struct Traffic { since: u64 = 0, samples: Vec<Sample> = [], devices: Vec<DeviceTraffic> = [] }
 @derive(std.Json)
 priv struct Snapshot {
     status: Status = Status {}
@@ -24,56 +42,131 @@ priv struct Snapshot {
     events: Vec<Event> = []
     feeds: Vec<Feed> = []
     prefs: Preferences = Preferences {}
+    traffic: Traffic = Traffic {}
 }
 @derive(std.Json)
 priv struct Change { mac: str, value: str }
 @derive(std.Json)
 priv struct Credentials { ssid: str, password: str }
+
+// One HTTP call for the host to make. The browser glue and the native loop both drain this queue.
 @derive(std.Json)
-priv struct Action { path: str, body: str }
+priv struct Request { id: u64, method: str, path: str, body: str = "", token: str = "" }
+
+// Per-device edits on the Devices page (alias text and the chosen route before Apply).
+priv struct Draft { mac: str, alias: str, route: str }
+
+priv const JOB_C: str = "Routing arrives with Job C"
+priv const BULLET: str = "\u{2022}"
 
 priv struct State {
     data: Snapshot = Snapshot {}
     demo: bool = false
+    glass: bool = false
     online: bool = false
-    page: str = "Overview"
+    page: str = "Login"
+    token: str = ""
+    token_shown: bool = false
+    login_error: str = ""
+    notice: str = ""
+    drafts: Vec<Draft> = []
     mac: str = ""
-    filter: str = "All"
     domain: str = ""
-    url: str = ""
+    kind: str = "All"
+    result: str = "All"
+    client: str = ""
+    search: str = ""
+    paused: bool = false
+    frozen: Vec<Event> = []
+    cleared: u64 = 0
     ssid: str = ""
     password: str = ""
-    days: str = "7"
-    alternate: bool = false
-    notice: str = ""
-    pending: Option<Action> = .None
+    password_shown: bool = false
+    url: str = ""
+    default_route: str = "portal"
+    route_note: str = ""
+    tor_note: str = ""
+    choice: str = "normal"
+    queue: Vec<Request> = []
+    sent: Vec<Request> = []
+    next_id: u64 = 1
     polling: bool = false
+    reduced: bool = false
 }
 
 priv enum Msg {
-    Page(str), Select(str), Filter(str), Domain(str), Url(str), Ssid(str), Password(str), Days(str),
-    Alternate, Policy(str), Add, Refresh, Save, Wifi, Boot(bool), Tick
+    Page(str), Token(str), ShowToken, Login, Restart, Refresh,
+    Edit(str), Alias(str, str), Route(str, str), Apply(str), Mode(str, str), Domain(str), Allow, Deny,
+    Kind(str), Result(str), Client(str), Search(str), Pause, Clear, Block(str, str), Unblock(str, str),
+    Ssid(str), Password(str), ShowPassword, Wifi, Url(str), AddList, UpdateLists,
+    DefaultRoute(str), SaveRouting, TorCheck, Preview, Choose(str), Connect, Tick
 }
 
-priv fn receive(mut s: State, raw: str) {
-    let .Ok(data) = try std.json.decode<Snapshot>(raw) else {
-        s.online = false
+// Masked text fields show bullets. Typing appends, deleting trims, pasting over bullets appends.
+priv fn masked(secret: str, shown: bool) -> str {
+    if shown { return secret.clone() }
+    let out = ""
+    for _ in 0..secret.len() { out.push(BULLET) }
+    out
+}
+
+priv fn unmask(secret: str, typed: str, shown: bool) -> str {
+    if shown { return typed.clone() }
+    let kept: u64 = 0
+    let tail = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < typed.len() {
+        if typed.len() - at >= 3 && typed.byte(at) == 0xe2 && typed.byte(at + 1) == 0x80 && typed.byte(at + 2) == 0xa2 {
+            if tail.is_empty() { kept += 1 }
+            at += 3
+        } else {
+            tail.push_byte(typed.byte(at))
+            at += 1
+        }
+    }
+    let base = secret[0..std.num.min(kept, secret.len())].clone()
+    base.push(tail.to_str() ?? "")
+    base
+}
+
+priv fn send(mut s: State, method: str, path: str, body: str) {
+    s.queue.push(Request { id: s.next_id, method: method.clone(), path: path.clone(), body: body.clone(), token: s.token.clone() })
+    s.next_id += 1
+}
+
+// Writes queue an action and a refresh. Demo mode never sends anything.
+priv fn act(mut s: State, path: str, body: str) {
+    if s.demo {
+        s.notice = "Demo data. Changes are not sent."
         return
     }
-    if !s.online {
-        s.days = "${data.prefs.days}"
-        s.alternate = data.prefs.alternate
-    }
-    s.data = data
-    s.online = true
+    send(mut s, "POST", path, body)
+    send(mut s, "GET", "dashboard", "")
+    s.notice = "Sending..."
 }
 
-priv fn queue(mut s: State, path: str, body: str) {
-    if s.demo { s.notice = "Demo only. Changes are disabled." }
-    else if s.pending.is_none() {
-        s.pending = .Some(Action { path: path.clone(), body: body.clone() })
-        s.notice = "Sending..."
+priv fn profile(d: Snapshot, mac: str) -> Profile {
+    for p in d.profiles {
+        if p.mac == mac { return Profile { mac: p.mac.clone(), policy: p.policy.clone(), alias: p.alias.clone() } }
     }
+    Profile { mac: mac.clone() }
+}
+
+priv fn draft(s: State, mac: str) -> Draft {
+    for d in s.drafts {
+        if d.mac == mac { return Draft { mac: d.mac.clone(), alias: d.alias.clone(), route: d.route.clone() } }
+    }
+    Draft { mac: mac.clone(), alias: profile(s.data, mac).alias, route: "normal" }
+}
+
+priv fn set_draft(mut s: State, move d: Draft) {
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].mac == d.mac {
+            s.drafts[i] = d
+            return
+        }
+    }
+    if s.drafts.len() < 256 { s.drafts.push(move d) }
 }
 
 priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -84,65 +177,193 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
             s.password = ""
             s.notice = ""
         }
-        .Select(mac) => { s.mac = mac
+        .Token(value) => s.token = unmask(s.token, value, s.token_shown)
+        .ShowToken => s.token_shown = !s.token_shown
+        .Login => {
+            s.token = s.token.trim()
+            if s.token.is_empty() { s.login_error = "Enter the administrator token." }
+            else {
+                send(mut s, "GET", "status", "")
+                s.login_error = "Connecting..."
+            }
+        }
+        .Restart => act(mut s, "ap/restart", "")
+        .Refresh => {
+            if !s.demo { send(mut s, "GET", "dashboard", "") }
+        }
+        .Edit(mac) => {
+            s.mac = if s.mac == mac { "" } else { mac }
             s.domain = ""
         }
-        .Filter(value) => s.filter = value
+        .Alias(mac, value) => {
+            let d = draft(s, mac)
+            d.alias = value
+            set_draft(mut s, move d)
+        }
+        .Route(mac, value) => {
+            let d = draft(s, mac)
+            d.route = value
+            set_draft(mut s, move d)
+        }
+        .Apply(mac) => {
+            let d = draft(s, mac)
+            act(mut s, "alias", std.json.encode(Change { mac: mac.clone(), value: d.alias.trim() }))
+            if s.demo { s.notice = "Demo data. Changes are not sent. $JOB_C." }
+            else { send(mut s, "POST", "route", std.json.encode(Change { mac: mac.clone(), value: d.route.clone() })) }
+        }
+        .Mode(mac, value) => act(mut s, "mode", std.json.encode(Change { mac, value }))
         .Domain(value) => s.domain = value
-        .Url(value) => s.url = value
+        .Allow => act(mut s, "allow", std.json.encode(Change { mac: s.mac.clone(), value: s.domain.trim() }))
+        .Deny => act(mut s, "deny", std.json.encode(Change { mac: s.mac.clone(), value: s.domain.trim() }))
+        .Kind(value) => s.kind = value
+        .Result(value) => s.result = value
+        .Client(value) => s.client = value
+        .Search(value) => s.search = value
+        .Pause => {
+            s.paused = !s.paused
+            if s.paused { s.frozen = s.data.events.clone() }
+        }
+        .Clear => {
+            s.cleared = s.data.now
+            s.frozen = []
+        }
+        .Block(mac, name) => act(mut s, "deny", std.json.encode(Change { mac, value: name }))
+        .Unblock(mac, name) => act(mut s, "allow", std.json.encode(Change { mac, value: name }))
         .Ssid(value) => s.ssid = value
-        .Password(value) => s.password = value
-        .Days(value) => s.days = value
-        .Alternate => s.alternate = !s.alternate
-        .Policy(value) => {
-            let custom = value == "allow" || value == "deny"
-            let body = std.json.encode(Change { mac: s.mac.clone(), value: if custom { s.domain.trim() } else { value.clone() } })
-            queue(mut s, if custom { value } else { "mode" }, body)
-        }
-        .Add => {
-            let body = std.json.encode(s.url.trim())
-            queue(mut s, "custom", body)
-        }
-        .Refresh => queue(mut s, "lists/update", "")
-        .Save => {
-            let days = std.num.parse_u64(s.days) ?? 0
-            let body = std.json.encode(Preferences { days, alternate: s.alternate })
-            if days == 0 || days > 30 { s.notice = "Choose 1 to 30 days." }
-            else { queue(mut s, "preferences", body) }
-        }
+        .Password(value) => s.password = unmask(s.password, value, s.password_shown)
+        .ShowPassword => s.password_shown = !s.password_shown
         .Wifi => {
-            let body = std.json.encode(Credentials { ssid: s.ssid.clone(), password: s.password.clone() })
+            let body = std.json.encode(Credentials { ssid: s.ssid.trim(), password: s.password.clone() })
             s.password = ""
-            queue(mut s, "wifi", body)
+            if s.demo { s.notice = "Demo data. Changes are not sent." }
+            else {
+                send(mut s, "POST", "wifi", body)
+                act(mut s, "ap/restart", "")
+            }
         }
-        .Boot(enabled) => queue(mut s, "boot", std.json.encode(enabled))
-        .Tick => ()
+        .Url(value) => s.url = value
+        .AddList => act(mut s, "custom", std.json.encode(s.url.trim()))
+        .UpdateLists => act(mut s, "lists/update", "")
+        .DefaultRoute(value) => s.default_route = value
+        .SaveRouting => {
+            if s.demo { s.route_note = JOB_C }
+            else {
+                send(mut s, "POST", "routing/default", std.json.encode(s.default_route))
+                s.route_note = "Saving..."
+            }
+        }
+        .TorCheck => {
+            if s.demo { s.tor_note = JOB_C }
+            else {
+                send(mut s, "GET", "route/tor-check", "")
+                s.tor_note = "Checking..."
+            }
+        }
+        .Preview => s.page = "Portal"
+        .Choose(value) => s.choice = value
+        .Connect => {
+            if s.demo { s.page = "Done" }
+            else {
+                send(mut s, "POST", "portal/choose", std.json.encode(s.choice))
+                s.notice = "Connecting..."
+            }
+        }
+        .Tick => {
+            if s.demo { demo_step(mut s.data) }
+            else if s.online && !s.token.is_empty() && s.queue.is_empty() && s.sent.is_empty() { send(mut s, "GET", "dashboard", "") }
+        }
     }
-    if !s.demo && (tick || !s.polling) {
+    if tick || !s.polling {
         s.polling = true
-        cmds.after(std.time.millis(3000), .Tick)
+        cmds.after(std.time.millis(2000), .Tick)
     }
     move cmds
 }
 
-priv fn demo() -> State {
-    let mac = "02:00:00:00:00:01"
-    let ip = "192.0.2.10"
-    let data = Snapshot {
-        status: Status { hotspot: true, ssid: "Demo network", clients: 2 }
-        blocked: 37, now: 86400
-        clients: [
-            Client { hostname: "Studio tablet", vendor: "Example", mac: mac.clone(), ip: ip.clone() },
-            Client { hostname: "Guest laptop", vendor: "Example", mac: "02:00:00:00:00:02", ip: "192.0.2.11" }
-        ]
-        feeds: [Feed { name: "Demo domains", url: "https://example.org/list", updated: 79200, count: 184320 }]
+// Takes the next queued request for the host. Responses come back by id through receive.
+priv fn take(mut s: State) -> Option<Request> {
+    if s.queue.is_empty() { return .None }
+    let r = s.queue.remove(0) ?? return .None
+    s.sent.push(Request { id: r.id, method: r.method.clone(), path: r.path.clone() })
+    .Some(r)
+}
+
+// status is the HTTP status, 0 when the request did not complete.
+priv fn receive(mut s: State, id: u64, status: u32, body: str) {
+    let path = ""
+    let i: u64 = 0
+    while i < s.sent.len() {
+        if s.sent[i].id == id {
+            path = s.sent[i].path.clone()
+            let _ = s.sent.remove(i) ?? return
+            break
+        }
+        i += 1
     }
-    for i in 0..6 {
-        let deny = i % 3 == 1
-        data.events.push(Event { ts: 86399 - i * 17, mac: mac.clone(), ip: ip.clone(), blocked: deny,
-            kind: if i % 2 == 0 { "DNS" } else { "SNI" },
-            name: if deny { "blocked.example" } else { "news.example" },
-            rule: if deny { "Demo domains" } else { "Default" } })
+    let ok = status >= 200 && status < 300
+    if status == 401 || status == 403 {
+        s.online = false
+        s.page = "Login"
+        s.login_error = "The engine rejected this token. Read admin.token again."
+        return
     }
-    State { demo: true, online: true, data, mac }
+    match path {
+        "status" => {
+            if ok {
+                s.login_error = ""
+                s.page = "Overview"
+                s.online = true
+                send(mut s, "GET", "dashboard", "")
+            } else { s.login_error = "Connection failed. Check the engine and token." }
+        }
+        "dashboard" => {
+            let .Ok(data) = try std.json.decode<Snapshot>(body) else {
+                s.online = false
+                return
+            }
+            s.data = data
+            s.online = true
+        }
+        "route" | "routing/default" | "route/tor-check" | "portal/choose" => {
+            let note = if status == 501 { JOB_C } else if ok { "Saved" } else { "Request failed" }
+            if path == "route/tor-check" { s.tor_note = note }
+            else if path == "routing/default" { s.route_note = note }
+            else { s.notice = note }
+        }
+        "" => ()
+        _ => {
+            if status == 0 { s.online = false }
+            s.notice = if ok { "Accepted" } else { "Request failed. Check input and admin access." }
+        }
+    }
+}
+
+// The query string chooses the start page: ?demo, &page=traffic, ?portal, &done=tor.
+priv fn boot(mut s: State, query: str) {
+    let q = if query.starts_with("?") { query[1..].clone() } else { query.clone() }
+    for part in q.split("&") {
+        if part == "demo" {
+            s.data = demo_data()
+            s.demo = true
+            s.online = true
+            if s.page == "Login" { s.page = "Overview" }
+        }
+        if part == "portal" { s.page = "Portal" }
+        if part.starts_with("done=") {
+            s.page = "Done"
+            s.choice = part[5..].clone()
+        }
+        if part.starts_with("page=") {
+            s.page = match part[5..].clone() {
+                "devices" => "Devices"
+                "traffic" => "Traffic"
+                "requests" => "Requests"
+                "network" => "Network"
+                "settings" => "Routing"
+                "portal" => "Portal"
+                "login" => "Login"
+                _ => "Overview"
+            }
+        }
+    }
 }

@@ -1,38 +1,51 @@
 namespace dashboard
 
-priv fn refresh_data(mut s: State, root: str) needs { std.sys.Fs, http.Client } {
-    let token = std.sys.Fs.read_text("$root/admin.token") ?? ""
+// Native window: same view as the browser, opaque theme, requests made with the http client.
+priv fn serve(mut s: State, root: str) needs { std.sys.Fs, http.Client } {
+    s.token = std.sys.Fs.read_text("$root/admin.token") ?? ""
     let url = "http://127.0.0.1:9090/api/"
-    if s.pending.clone() is .Some(a) {
-        s.pending = .None
-        s.notice = "Request failed. Check input and admin access."
-        if !token.is_empty() {
-            let request = http.ClientRequest.post("$url${a.path}").with_json_body(a.body).with_bearer(token) ?? return
-            if (try http.Client.execute(request)) is .Ok(reply) && reply.is_ok() { s.notice = "Accepted" }
+    while take(mut s) is .Some(r) {
+        let status: u32 = 0
+        let body = ""
+        if !r.token.is_empty() {
+            let req = if r.method == "POST" { http.ClientRequest.post("$url${r.path}").with_json_body(r.body) }
+                else { http.ClientRequest.get("$url${r.path}") }
+            if (try req.with_bearer(r.token)) is .Ok(request) {
+                if (try http.Client.execute(request)) is .Ok(reply) {
+                    status = reply.status.to_u32()
+                    body = reply.text() ?? ""
+                }
+            }
+        }
+        receive(mut s, r.id, status, body)
+        if r.path == "dashboard" && status == 0 {
+            let raw = std.sys.Fs.read_text("$root/status.json") ?? ""
+            s.data.status = std.json.decode<Status>(raw) ?? Status { reason: "No watchdog report" }
         }
     }
-    if !token.is_empty() {
-        let request = http.ClientRequest.get("${url}dashboard").with_bearer(token) ?? return
-        if (try http.Client.execute(request)) is .Ok(reply) && reply.is_ok() {
-            receive(mut s, reply.text() ?? "")
-            return
-        }
-    }
-    s.online = false
-    let raw = std.sys.Fs.read_text("$root/status.json") ?? ""
-    s.data.status = std.json.decode<Status>(raw) ?? Status { reason: "No watchdog report" }
+    if s.page == "Login" { s.page = "Overview" }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             let root = std.path.join(std.sys.Env.var("ProgramData") ?? return 1, "PC-Hotspot")
-            let s = if std.os.args().contains("--demo") { demo() } else { State {} }
-            if !s.demo { refresh_data(mut s, root) }
-            ui.run("PC-Hotspot", 1120.0, 740.0, move s, draw, { mut state, move msg, move cmds =>
-                let tick = msg is .Tick
+            let args = std.os.args()
+            let s = State { page: "Overview" }
+            let query = ""
+            for a in args {
+                if a == "--demo" { query.push("&demo") }
+                if a.starts_with("--page=") { query.push("&page=${a[7..]}") }
+                if a == "--portal" { query.push("&portal") }
+            }
+            boot(mut s, query)
+            if !s.demo {
+                send(mut s, "GET", "dashboard", "")
+                serve(mut s, root)
+            }
+            ui.run("PC-Hotspot", 1280.0, 820.0, move s, draw, { mut state, move msg, move cmds =>
                 let result = on(mut state, move msg, move cmds)
-                if !state.demo && (tick || state.pending.is_some()) { refresh_data(mut state, root) }
+                if !state.demo { serve(mut state, root) }
                 move result
             })
         }

@@ -1,0 +1,171 @@
+namespace dashboard
+
+// Traffic page throughput chart. Blood computes the series, the axis and every vertex.
+// The browser uploads the vertices to WebGL2 as-is; the native window paints the same curve on a canvas.
+
+priv const POINTS: u64 = 30
+priv const STEPS: u64 = 6
+
+priv struct Series { rx: Vec<f32> = [], tx: Vec<f32> = [], top: f32 = 1000.0 }
+
+@derive(Copy)
+priv struct P { x: f32, y: f32 }
+
+priv fn series(t: Traffic) -> Series {
+    let rx: Vec<f32> = []
+    let tx: Vec<f32> = []
+    let n = t.samples.len()
+    let start = if n > POINTS + 1 { n - POINTS - 1 } else { 0 }
+    for i in start + 1..n {
+        let a = t.samples[i - 1]
+        let b = t.samples[i]
+        let dt = if b.ts > a.ts { b.ts - a.ts } else { 1 }
+        rx.push(((b.rx - std.num.min(a.rx, b.rx)) / dt).to_f32())
+        tx.push(((b.tx - std.num.min(a.tx, b.tx)) / dt).to_f32())
+    }
+    let out = Series {}
+    for _ in rx.len()..POINTS {
+        out.rx.push(0.0)
+        out.tx.push(0.0)
+    }
+    let peak: f32 = 0.0
+    for i in 0..rx.len() {
+        out.rx.push(rx[i])
+        out.tx.push(tx[i])
+        peak = std.num.max(peak, std.num.max(rx[i], tx[i]))
+    }
+    out.top = nice_top(peak)
+    out
+}
+
+// Smallest 1, 2 or 5 times a power of ten (in KB/s or MB/s) above the peak, so the axis reads cleanly.
+priv fn nice_top(peak: f32) -> f32 {
+    let unit: f32 = if peak * 1.08 > 1048576.0 { 1048576.0 } else { 1024.0 }
+    let base: f32 = unit
+    loop {
+        for m in [1.0f32, 2.0, 5.0] {
+            if base * m >= peak * 1.08 { return base * m }
+        }
+        base = base * 10.0
+        if base > 1.0e12 { return base }
+    }
+}
+
+// Catmull-Rom through the samples, STEPS points per interval.
+priv fn curve(vals: Vec<f32>, top: f32, w: f32, h: f32, steps: u64) -> Vec<P> {
+    let n = vals.len()
+    let out: Vec<P> = []
+    if n < 2 { return out }
+    let pts: Vec<P> = []
+    for i in 0..n {
+        let y = h - std.num.clamp(vals[i] / top, 0.0, 1.0) * (h - 4.0)
+        pts.push(P { x: i.to_f32() / (n - 1).to_f32() * w, y })
+    }
+    for i in 0..n - 1 {
+        let p0 = pts[if i == 0 { 0 } else { i - 1 }]
+        let p1 = pts[i]
+        let p2 = pts[i + 1]
+        let p3 = pts[std.num.min(i + 2, n - 1)]
+        for k in 0..steps {
+            let t = k.to_f32() / steps.to_f32()
+            let t2 = t * t
+            let t3 = t2 * t
+            let x = 0.5 * (2.0 * p1.x + (p2.x - p0.x) * t + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2 + (3.0 * p1.x - p0.x - 3.0 * p2.x + p3.x) * t3)
+            let y = 0.5 * (2.0 * p1.y + (p2.y - p0.y) * t + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2 + (3.0 * p1.y - p0.y - 3.0 * p2.y + p3.y) * t3)
+            out.push(P { x, y: std.num.clamp(y, 1.0, h) })
+        }
+    }
+    out.push(pts[n - 1])
+    out
+}
+
+// Vertex layout: x, y in chart pixels, then r, g, b, a (straight alpha). Six floats per vertex.
+priv fn vertex(mut m: Vec<f32>, p: P, rgb: u32, a: f32) {
+    m.push(p.x)
+    m.push(p.y)
+    m.push(((rgb >> 16) & 255).to_f32() / 255.0)
+    m.push(((rgb >> 8) & 255).to_f32() / 255.0)
+    m.push((rgb & 255).to_f32() / 255.0)
+    m.push(a)
+}
+
+priv fn quad(mut m: Vec<f32>, a: P, b: P, c: P, d: P, rgb: u32, aa: f32, ab: f32, ac: f32, ad: f32) {
+    vertex(mut m, a, rgb, aa)
+    vertex(mut m, b, rgb, ab)
+    vertex(mut m, c, rgb, ac)
+    vertex(mut m, a, rgb, aa)
+    vertex(mut m, c, rgb, ac)
+    vertex(mut m, d, rgb, ad)
+}
+
+priv fn normal(pts: Vec<P>, i: u64) -> P {
+    let a = pts[if i == 0 { 0 } else { i - 1 }]
+    let b = pts[std.num.min(i + 1, pts.len() - 1)]
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.0001 { return P { x: 0.0, y: -1.0 } }
+    P { x: -dy / len, y: dx / len }
+}
+
+priv fn off(p: P, n: P, d: f32) -> P { P { x: p.x + n.x * d, y: p.y + n.y * d } }
+
+// Gradient area under the curve, then a 2.4 px line with a 1.2 px feathered edge on each side.
+priv fn plot(mut m: Vec<f32>, pts: Vec<P>, h: f32, rgb: u32, fill: f32) {
+    for i in 0..pts.len() - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        quad(mut m, a, b, P { x: b.x, y: h }, P { x: a.x, y: h }, rgb, fill, fill, 0.0, 0.0)
+    }
+    for i in 0..pts.len() - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        let na = normal(pts, i)
+        let nb = normal(pts, i + 1)
+        quad(mut m, off(a, na, 1.2), off(b, nb, 1.2), off(b, nb, -1.2), off(a, na, -1.2), rgb, 1.0, 1.0, 1.0, 1.0)
+        quad(mut m, off(a, na, 2.4), off(b, nb, 2.4), off(b, nb, 1.2), off(a, na, 1.2), rgb, 0.0, 0.0, 1.0, 1.0)
+        quad(mut m, off(a, na, -1.2), off(b, nb, -1.2), off(b, nb, -2.4), off(a, na, -2.4), rgb, 1.0, 1.0, 0.0, 0.0)
+    }
+}
+
+priv fn chart_mesh(s: Series, w: f32, h: f32) -> Vec<f32> {
+    let m: Vec<f32> = []
+    if w < 8.0 || h < 8.0 { return m }
+    for k in 0..4 {
+        let y = (h - 4.0) * k.to_f32() / 4.0 + 4.0
+        quad(mut m, P { x: 0.0, y: y - 0.5 }, P { x: w, y: y - 0.5 }, P { x: w, y: y + 0.5 }, P { x: 0.0, y: y + 0.5 },
+            MUTED, 0.16, 0.16, 0.16, 0.16)
+    }
+    plot(mut m, curve(s.tx, s.top, w, h, STEPS), h, TX_INK, 0.20)
+    plot(mut m, curve(s.rx, s.top, w, h, STEPS), h, RX_INK, 0.32)
+    m
+}
+
+// Native window: same curve on a ui canvas (at most 128 triangles and 256 strokes).
+priv fn paint_chart(mut c: ui.canvas.Ctx, s: Series, w: f32, h: f32) {
+    for k in 0..4 {
+        let y = (h - 4.0) * k.to_f32() / 4.0 + 4.0
+        c.line(ui.canvas.Pt { x: 0.0, y }, ui.canvas.Pt { x: w, y }, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(MUTED, 0.16) })
+    }
+    paint_series(mut c, s.tx, s.top, w, h, TX_INK, 0.20)
+    paint_series(mut c, s.rx, s.top, w, h, RX_INK, 0.30)
+}
+
+priv fn paint_series(mut c: ui.canvas.Ctx, vals: Vec<f32>, top: f32, w: f32, h: f32, rgb: u32, alpha: f32) {
+    let coarse = curve(vals, top, w, h, 1)
+    let fill = ui.Color.from_rgb(rgb, alpha)
+    let clear = ui.Color.from_rgb(rgb, 0.0)
+    for i in 0..coarse.len() - 1 {
+        let a = ui.canvas.Pt { x: coarse[i].x, y: coarse[i].y }
+        let b = ui.canvas.Pt { x: coarse[i + 1].x, y: coarse[i + 1].y }
+        let bb = ui.canvas.Pt { x: b.x, y: h }
+        let ab = ui.canvas.Pt { x: a.x, y: h }
+        c.tri(a, b, bb, fill, fill, clear, 0)
+        c.tri(a, bb, ab, fill, clear, clear, 0)
+    }
+    let fine = curve(vals, top, w, h, 3)
+    for i in 0..fine.len() - 1 {
+        c.line(ui.canvas.Pt { x: fine[i].x, y: fine[i].y }, ui.canvas.Pt { x: fine[i + 1].x, y: fine[i + 1].y },
+            ui.canvas.StrokeStyle { width: 2.2, ink: ui.Color.from_rgb(rgb, 1.0) })
+    }
+}

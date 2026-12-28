@@ -139,13 +139,39 @@ function Get-HotspotDevices($Manager, [int]$Index, $Vendors) {
 
 function Get-HotspotStatus($Manager, [int]$Index, [string]$Reason = '', [string]$Ssid = '') {
     $on = $Manager.TetheringOperationalState -eq 'On'
-    if ($on -and !$Ssid) { $Ssid = $Manager.GetCurrentAccessPointConfiguration().Ssid }
+    $band = ''
+    $security = ''
+    if ($on) {
+        $config = $Manager.GetCurrentAccessPointConfiguration()
+        if (!$Ssid) { $Ssid = $config.Ssid }
+        # Band and AuthenticationKind exist on newer Windows 11 builds only.
+        try { $band = switch ([string]$config.Band) { 'TwoPointFourGigahertz' { '2.4 GHz' } 'FiveGigahertz' { '5 GHz' } 'SixGigahertz' { '6 GHz' } 'Auto' { 'Auto' } default { '' } } } catch {}
+        try { $security = [string]$config.AuthenticationKind } catch {}
+    }
+    $adapter = ''
+    $rx = 0
+    $tx = 0
+    if ($on -and $Index -gt 0) {
+        try {
+            $nic = Get-NetAdapter -InterfaceIndex $Index -ErrorAction Stop
+            $adapter = [string]$nic.InterfaceDescription
+            $stats = $nic | Get-NetAdapterStatistics -ErrorAction Stop
+            # Device perspective: bytes the PC sent reached devices (rx), bytes it received came from them (tx).
+            $rx = [uint64]$stats.SentBytes
+            $tx = [uint64]$stats.ReceivedBytes
+        } catch {}
+    }
     [ordered]@{
         hotspot = $on
         ssid = if ($on) { $Ssid } else { '' }
         clients = [int]$Manager.ClientCount
         reason = $Reason
         ifindex = if ($on) { $Index } else { 0 }
+        adapter = $adapter
+        band = $band
+        security = $security
+        rx = $rx
+        tx = $tx
     }
 }
 

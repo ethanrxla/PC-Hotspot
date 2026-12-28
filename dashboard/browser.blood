@@ -4,7 +4,7 @@ priv struct Browser { surface: ui.web.Surface<Msg>, state: State }
 
 @export("open_surface")
 pub fn open_surface(w: f32, h: f32, reduced: u32) -> u64 {
-    let b = Browser { surface: ui.web.Surface.open_with_capacity<Msg>(4096, w, h, reduced != 0), state: State {} }
+    let b = Browser { surface: ui.web.Surface.open_with_capacity<Msg>(4096, w, h, reduced != 0), state: State { glass: true, reduced: reduced != 0 } }
     std.hot.try_box_new(move b).ok() ?? 0
 }
 
@@ -27,15 +27,18 @@ pub fn edit_surface(id: u64, field: u64, ns: u64, basis: u64, op: u32, anchor: u
     ok
 }
 
-@export("dashboard_load")
-pub fn dashboard_load(id: u64, data: [u8], result: u32) {
+// Host glue entry points. The browser passes its query string once, then drains Blood's request
+// queue, performs each fetch and hands the status and body back.
+priv fn copy_out(raw: str, mut out: [u8]) -> u32 {
+    if raw.len() > out.len() { return 0 }
+    for i in 0..raw.len() { out[i] = raw.byte(i) }
+    raw.len().to_u32()
+}
+
+@export("dashboard_boot")
+pub fn dashboard_boot(id: u64, query: [u8]) {
     let .Some(b) = std.hot.try_box_take<Browser>(id) else { return }
-    if result == 3 { b.state = demo() }
-    else {
-        receive(mut b.state, std.text.from_utf8_slice(data) ?? "")
-        if result == 1 { b.state.notice = "Accepted" }
-        if result == 2 { b.state.notice = "Request failed. Check input and admin access." }
-    }
+    boot(mut b.state, std.text.from_utf8_slice(query) ?? "")
     b.surface.win.invalidate()
     let _ = std.hot.try_box_put(id, move b)
 }
@@ -44,16 +47,45 @@ pub fn dashboard_load(id: u64, data: [u8], result: u32) {
 pub fn dashboard_take(id: u64, mut out: [u8]) -> u32 {
     let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
     let n: u32 = 0
-    if b.state.pending is .Some(action) {
-        let raw = std.json.encode(action)
-        if raw.len() <= out.len() {
-            for i in 0..raw.len() { out[i] = raw.byte(i) }
-            n = raw.len().to_u32()
-        }
-        b.state.pending = .None
-    }
+    if out.len() >= 65536 && take(mut b.state) is .Some(r) { n = copy_out(std.json.encode(r), mut out) }
     let _ = std.hot.try_box_put(id, move b)
     n
+}
+
+@export("dashboard_load")
+pub fn dashboard_load(id: u64, request: u64, status: u32, data: [u8]) {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return }
+    receive(mut b.state, request, status, std.text.from_utf8_slice(data) ?? "")
+    b.surface.win.invalidate()
+    let _ = std.hot.try_box_put(id, move b)
+}
+
+@export("dashboard_glsl")
+pub fn dashboard_glsl(which: u32, mut out: [u8]) -> u32 { copy_out(glsl(which), mut out) }
+
+// Background uniforms for this frame: time, traffic heat, and 1 while the background should animate.
+@export("dashboard_uniforms")
+pub fn dashboard_uniforms(id: u64, ns: u64, mut out: [f32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let (t, heat) = uniforms(b.state, ns)
+    let motion = !b.state.reduced
+    let _ = std.hot.try_box_put(id, move b)
+    if out.len() < 3 { return 0 }
+    out[0] = t
+    out[1] = heat
+    out[2] = if motion { 1.0 } else { 0.0 }
+    3
+}
+
+// Throughput chart vertices for a w x h point slot: x, y, r, g, b, a per vertex, triangles.
+@export("dashboard_chart")
+pub fn dashboard_chart(id: u64, w: f32, h: f32, mut out: [f32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    let mesh = if b.state.page == "Traffic" { chart_mesh(series(b.state.data.traffic), w, h) } else { [] }
+    let _ = std.hot.try_box_put(id, move b)
+    if mesh.len() > out.len() { return 0 }
+    for i in 0..mesh.len() { out[i] = mesh[i] }
+    mesh.len().to_u32()
 }
 
 @export("read_surface_quads")

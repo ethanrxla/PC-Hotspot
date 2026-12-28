@@ -10,10 +10,17 @@ priv struct Status {
     clients: u64 = 0
     reason: str = ""
     ifindex: u32 = 0
+    // Written by the watchdog from WinRT tethering and the ICS adapter. Empty or 0 when Windows does not report them.
+    adapter: str = ""
+    band: str = ""
+    security: str = ""
+    // Cumulative ICS adapter bytes as seen by devices: rx reached them, tx came from them.
+    rx: u64 = 0
+    tx: u64 = 0
 }
 
 @derive(std.Json)
-priv struct Profile { mac: str, policy: DevicePolicy }
+priv struct Profile { mac: str, policy: DevicePolicy, alias: str = "" }
 
 @derive(std.Json)
 priv struct Change { mac: str, value: str }
@@ -62,19 +69,24 @@ priv fn mac_text(raw: str) -> str {
 priv fn apply_change(mut profiles: Vec<Profile>, command: str, input: Change) -> bool {
     let mac = mac_text(input.mac)
     if mac.is_empty() { return false }
-    let value = if command == "mode" {
+    if command == "alias" && !valid_alias(input.value) { return false }
+    let value = if command == "alias" { input.value.trim() } else if command == "mode" {
         if input.value != "filtered" && input.value != "strict" && input.value != "off" { return false }
         input.value.clone()
     } else {
         if command != "allow" && command != "deny" { return false }
         domain_name(input.value)
     }
-    if value.is_empty() { return false }
+    if value.is_empty() && command != "alias" { return false }
     let i: u64 = 0
     while i < profiles.len() && profiles[i].mac != mac { i += 1 }
     if i == profiles.len() {
         if i >= 4096 { return false }
         profiles.push(Profile { mac, policy: DevicePolicy {} })
+    }
+    if command == "alias" {
+        profiles[i].alias = value
+        return true
     }
     let policy = profiles[i].policy.clone()
     match command {
@@ -87,6 +99,16 @@ priv fn apply_change(mut profiles: Vec<Profile>, command: str, input: Change) ->
         }
     }
     profiles[i].policy = policy
+    true
+}
+
+// Aliases are display names: up to 32 bytes, no control characters. Empty clears.
+priv fn valid_alias(raw: str) -> bool {
+    let name = raw.trim()
+    if name.len() > 32 { return false }
+    for i in 0..name.len() {
+        if name.byte(i) < 32 || name.byte(i) == 127 { return false }
+    }
     true
 }
 
@@ -143,6 +165,14 @@ priv fn tail(root: str) -> Vec<Event> needs { std.sys.Fs, std.sys.Clock } {
     out
 }
 
+// Tor, WireGuard and captive-portal routing are Job C (blood/routing). Their routes exist so the
+// dashboard controls are wired, and answer 501 until that engine work lands.
+priv const JOB_C: str = "Routing arrives with Job C"
+
+priv fn job_c_status(route: u32) -> u16 {
+    match route { 17 | 18 | 19 | 30 | 31 => 501, _ => 404 }
+}
+
 @derive(std.Json)
 priv struct Overview { status: Status, counters: Counters }
 @derive(std.Json)
@@ -169,6 +199,14 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
         b.add(.Post, "/api/custom", 11)?
         b.add(.Post, "/api/wifi", 12)?
         b.add(.Post, "/api/boot", 13)?
+        b.add(.Post, "/api/alias", 14)?
+        b.add(.Post, "/api/ap/restart", 15)?
+        b.add(.Get, "/api/traffic", 16)?
+        b.add(.Post, "/api/route", 17)?
+        b.add(.Get, "/api/routing/default", 18)?
+        b.add(.Post, "/api/routing/default", 19)?
+        b.add(.Get, "/api/route/tor-check", 30)?
+        b.add(.Post, "/api/portal/choose", 31)?
         b.add(.Get, "/", 20)?
         b.add(.Get, "/surface.wasm", 21)?
         b.add(.Get, "/host.js", 22)?
@@ -203,6 +241,12 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
         match req.route_id {
             9 => http.Response.json(200, dashboard(root)).with_header("Cache-Control", "no-store")
             10 | 11 | 12 | 13 => settings(mut req, root, win)
+            15 => {
+                std.sys.Fs.write_atomic("$root/restart", "1") ?? return http.Response.json(500, "cannot queue restart")
+                http.Response.json(202, "queued")
+            }
+            16 => http.Response.json(200, read_json("$root/traffic.json", Traffic {})).with_header("Cache-Control", "no-store")
+            17 | 18 | 19 | 30 | 31 => http.Response.json(job_c_status(req.route_id), JOB_C)
             1 => http.Response.json(200, Overview {
                 status: read_json("$root/status.json", Status {}),
                 counters: read_json("$root/counters.json", Counters {})
@@ -221,7 +265,7 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
                 http.Response.json(202, "queued")
             }
             _ => {
-                let command = match req.route_id { 6 => "mode", 7 => "allow", _ => "deny" }
+                let command = match req.route_id { 6 => "mode", 7 => "allow", 14 => "alias", _ => "deny" }
                 let input = req.json<Change>() ?? return http.Response.json(400, "expected mac and value")
                 let .Some(profiles) = profiles_at(root) else { return http.Response.json(500, "cannot read profiles") }
                 if !apply_change(mut profiles, command, input) { return http.Response.json(400, "invalid policy") }

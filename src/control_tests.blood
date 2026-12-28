@@ -30,3 +30,47 @@ test "control rejects DNS rebinding, foreign origins and missing tokens" {
     headers.host = "example.com"
     assert !authorized(headers, "test")
 }
+
+test "aliases are stored on device profiles and validated" {
+    let p: Vec<Profile> = []
+    let mac = "02:00:00:00:00:0c"
+    assert apply_change(mut p, "alias", Change { mac: mac.clone(), value: "  Studio tablet " })
+    assert p.len() == 1 && p[0].alias == "Studio tablet"
+    assert !apply_change(mut p, "alias", Change { mac: mac.clone(), value: "a very long alias that exceeds thirty two bytes" })
+    assert !apply_change(mut p, "alias", Change { mac: mac.clone(), value: "bad\u{7}" })
+    assert apply_change(mut p, "alias", Change { mac: mac.clone(), value: "" })
+    assert p[0].alias.is_empty() && p[0].policy.mode == "filtered"
+    let old = std.json.decode<Profile>("{\"mac\":\"02:00:00:00:00:0c\",\"policy\":{\"mode\":\"strict\"}}")?
+    assert old.alias.is_empty() && old.policy.mode == "strict"
+}
+
+test "traffic samples throughput and tracks connected devices" {
+    let t = Traffic {}
+    let mac = "02:00:00:00:00:01"
+    let clients: Vec<Client> = [Client { mac: mac.clone(), ip: "192.168.137.20", hostname: "", vendor: "" }]
+    let status = Status { hotspot: true, rx: 1000, tx: 400 }
+    traffic_tick(mut t, status, clients, 100)
+    count_upload(mut t, mac, 1500)
+    count_upload(mut t, "", 99)
+    traffic_tick(mut t, Status { hotspot: true, rx: 2000, tx: 900 }, clients, 101)
+    traffic_tick(mut t, Status { hotspot: true, rx: 5000, tx: 1900 }, clients, 102)
+    assert t.since == 100 && t.samples.len() == 2
+    assert t.samples[1].rx == 5000 && t.samples[1].ts == 102
+    assert t.devices.len() == 1 && t.devices[0].up == 1500 && t.devices[0].first == 100
+    traffic_tick(mut t, Status {}, [], 110)
+    assert t.devices[0].first == 0 && t.devices[0].up == 1500
+    for i in 0..100 { traffic_tick(mut t, Status { hotspot: true, rx: i + 1, tx: 1 }, [], 200 + i * 2) }
+    assert t.samples.len() == SAMPLES
+}
+
+test "dashboard snapshot carries AP details and traffic, routing waits for Job C" {
+    let legacy = std.json.decode<Status>("{\"hotspot\":true,\"ssid\":\"Demo\",\"clients\":1}")?
+    assert legacy.band.is_empty() && legacy.rx == 0
+    let raw = std.json.encode(Dashboard {
+        status: Status { hotspot: true, band: "2.4 GHz", security: "WPA2", rx: 7 }, blocked: 0, now: 1,
+        clients: [], profiles: [], events: [], feeds: [], prefs: Preferences {},
+        traffic: Traffic { since: 1, samples: [Sample { ts: 1, rx: 7, tx: 3 }] }
+    })
+    assert raw.contains("\"band\":\"2.4 GHz\"") && raw.contains("\"samples\":[{\"ts\":1,\"rx\":7,\"tx\":3}]")
+    assert job_c_status(17) == 501 && job_c_status(30) == 501 && job_c_status(5) == 404
+}

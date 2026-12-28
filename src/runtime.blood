@@ -36,7 +36,9 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 if snapshots.try_recv() is .Ok(snapshot) { lists = snapshot }
                 e.profiles = profiles_at(root) ?? return false
                 e.clients = read_json<Vec<Client>>("$root/devices.json", [])
+                traffic_tick(mut e.traffic, read_json("$root/status.json", Status {}), e.clients, now)
                 store_json("$root/counters.json", e.counters)?
+                store_json("$root/traffic.json", e.traffic)?
                 std.sys.Fs.write_atomic("$root/heartbeat.txt", owner)?
                 if Divert.watch() == 0 { return false }
             }

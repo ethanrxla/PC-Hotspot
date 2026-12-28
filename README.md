@@ -45,7 +45,7 @@ try {
 .\build\pc-hotspot.exe run
 ```
 
-Wait for the first feed download. From another elevated window run `build\dashboard.exe` or open [the loopback dashboard](http://127.0.0.1:9090/). Enter the current contents of `%ProgramData%\PC-Hotspot\admin.token` in the browser. Keep this bearer token private. It changes on each start. Use `/?demo` for synthetic data. The password field in Settings currently displays typed characters. Only use it in private. Changes to credentials take effect on restart.
+Wait for the first feed download. From another elevated window run `build\dashboard.exe` or open [the loopback dashboard](http://127.0.0.1:9090/). Enter the current contents of `%ProgramData%\PC-Hotspot\admin.token` in the browser. Keep this bearer token private. It changes on each start. Use `/?demo` for synthetic data. Apply & Restart Hotspot in Network Settings saves the credentials and asks the watchdog to stop and start sharing.
 
 For unattended startup, stop the manual instance, verify sharing has stopped and run the following from a trusted build.
 
@@ -55,6 +55,22 @@ Start-ScheduledTask -TaskName PC-Hotspot
 ```
 
 Settings enables or disables the installed SYSTEM task. Remove it with `scripts\uninstall-task.ps1`. The watchdog stops sharing on engine failure. Check the last watchdog report with `build\pc-hotspot.exe status` if the browser disconnects.
+
+## Dashboard
+
+The dashboard is a Blood port of the original Python templates: Overview, Devices, Traffic, Requests, Network Settings and Routing Settings, plus the captive portal, its done page and the token sign-in. All pages, state, requests, the Traffic chart geometry, the WebGL2 shaders and the animated background are Blood (`dashboard/*.blood`). The browser build compiles the same view code to `surface.wasm`; `web/bridge.js` only passes bytes, makes the fetches Blood queues and issues the WebGL2 draw calls. The native window (`build\dashboard.exe`) uses the same view code. Use `--demo --page=traffic` or `/?demo&page=traffic` to open a page (`devices`, `traffic`, `requests`, `network`, `settings`, `portal`, `login`).
+
+Windows Mobile Hotspot does not report per-device signal or download bytes, and apps cannot set its channel. Those cells show a dash. Per-device upload bytes come from the engine's packet counters, hotspot totals and throughput from the ICS adapter statistics. Tor, WireGuard and captive-portal routing arrive with Job C: their controls call `/api/route`, `/api/routing/default`, `/api/route/tor-check` and `/api/portal/choose`, which answer 501 until then. Claude analysis is Phase 2. The portal page is built and testable with `/?demo&portal`, but the engine does not serve it to hotspot clients yet.
+
+| | |
+|---|---|
+| ![Overview](docs/overview.png) | ![Devices](docs/devices.png) |
+| ![Traffic](docs/traffic.png) | ![Requests](docs/requests.png) |
+| ![Network Settings](docs/network-settings.png) | ![Routing Settings](docs/routing-settings.png) |
+| ![Captive portal](docs/captive-portal.png) | ![Portal done](docs/portal-done.png) |
+| ![Sign in](docs/login.png) | |
+
+Screenshots use synthetic demo data.
 
 ## Coverage and limits
 
