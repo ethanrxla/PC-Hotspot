@@ -2,8 +2,6 @@
 
 PC-Hotspot monitors devices connected to Windows Mobile Hotspot. Tell users before they join. The engine records device identifiers, DNS names, visible TLS server names, decisions and matching rules locally in the administrator-only ProgramData directory. Logs rotate after seven days by default. DNS queries for allowed names go to Cloudflare Families. No request logs are uploaded.
 
-![WebGL2 dashboard with synthetic data](docs/web.png)
-
 ## Build
 
 Use 64-bit Windows 11, a Mobile Hotspot capable Wi-Fi adapter, Ethernet uplink, Direct3D 12, Blood 0.0.26, LLVM with lld-link and wasm-ld, MSVC Build Tools and Windows SDK. Blood for Windows is experimental. Use a trusted checkout of [Blood](https://github.com/anomalyco/blood) for its browser host modules. Run from the project root in PowerShell.
