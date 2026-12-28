@@ -24,4 +24,3 @@ try {
     }
 } finally { $zip.Dispose() }
 Write-Output 'WinDivert x64 verified and staged beside the engine. No driver was loaded.'
-
