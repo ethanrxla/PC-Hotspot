@@ -12,7 +12,7 @@ priv struct Profile { mac: str, policy: Policy }
 priv struct Event { ts: u64, mac: str, ip: str, kind: str, name: str, blocked: bool, rule: str }
 @derive(std.Json)
 priv struct Feed { name: str, url: str, count: u64, updated: u64, bytes: u64 = 0, error: str = "" }
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct Preferences { days: u64 = 7, alternate: bool = false }
 @derive(std.Json)
 priv struct Snapshot {

@@ -1,6 +1,6 @@
 namespace hotspot
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct Preferences { days: u64 = 7, alternate: bool = false }
 @derive(std.Json)
 priv struct Credentials { ssid: str, password: str }
