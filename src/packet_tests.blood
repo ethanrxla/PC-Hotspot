@@ -42,5 +42,14 @@ test "IPv4 SYN reset and UDP DNS reply swap endpoints" {
 test "IP lengths and transport offsets are bounded" (seed: u64, mut t: std.Tape) {
     let d: Vec<u8> = []
     for _ in 0..(seed % 16 + t.pick(512)) { d.push(t.pick(256).to_u8()) }
-    if packet(d) is .Some(p) { assert p.offset <= d.len() }
+    let result = packet(d)
+    assert match result {
+        .Some(p) => p.offset >= 20 && p.offset <= d.len()
+        .None => true
+    }
+    // Also exercise accepted packets on every trial, regardless of random bytes.
+    let udp = Packet { proto: 17, ..test_packet(53) }
+    let header = Vec.filled<u8>(20, 0)
+    header[0] = 69
+    assert packet(reply(header, udp, 0, 0, 0, d)) is .Some(p) && p.offset == 28
 }

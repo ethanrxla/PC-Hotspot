@@ -29,7 +29,7 @@ priv struct Event {
     rule: str
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct Counters {
     blocked: u64 = 0
     dns: u64 = 0
@@ -154,9 +154,11 @@ priv fn profiles_at(root: str) -> Option<Vec<Profile>> needs { std.sys.Fs } {
     .Some(std.json.decode<Vec<Profile>>(raw) ?? return .None)
 }
 
-priv fn authorized(host: str, origin: str, auth: str, token: str) -> bool {
-    host == "127.0.0.1:9090" && (origin.is_empty() || origin == "http://127.0.0.1:9090") &&
-        !token.is_empty() && auth == "Bearer $token"
+priv struct AdminHeaders { host: str, origin: str = "", auth: str = "" }
+
+priv fn authorized(headers: AdminHeaders, token: str) -> bool {
+    headers.host == "127.0.0.1:9090" && (headers.origin.is_empty() || headers.origin == "http://127.0.0.1:9090") &&
+        !token.is_empty() && headers.auth == "Bearer $token"
 }
 
 priv layer Control(root: str, token: str): http.App needs { std.sys.Fs, std.sys.Clock } {
@@ -172,8 +174,11 @@ priv layer Control(root: str, token: str): http.App needs { std.sys.Fs, std.sys.
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if !authorized(req.header("host") ?? "", req.header("origin") ?? "",
-                req.header("authorization") ?? "", token) {
+        if !authorized(AdminHeaders {
+            host: req.header("host") ?? "",
+            origin: req.header("origin") ?? "",
+            auth: req.header("authorization") ?? ""
+        }, token) {
             return http.Response.json(403, "local admin token required")
         }
         if http.unmatched_response(req) is .Some(r) { return r }

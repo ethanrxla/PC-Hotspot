@@ -30,5 +30,10 @@ test "untrusted record and extension lengths" (seed: u64, mut t: std.Tape) {
     for _ in 0..(seed % 12 + t.pick(1024)) { data.push(t.pick(256).to_u8()) }
     data.put_u16_be(3, (data.len() - 5).to_u16())
     data.put_u16_be(7, (data.len() - 9).to_u16())
-    let _ = inspect_tls(data)
+    // A complete record with a matching handshake length cannot need more bytes.
+    assert match inspect_tls(data) {
+        .Pending => false
+        .Rejected => true
+        .Ready(h) => !h.name.is_empty() && h.name.len() <= 253
+    }
 }

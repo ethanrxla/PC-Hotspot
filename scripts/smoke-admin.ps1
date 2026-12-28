@@ -36,7 +36,23 @@ try {
     if ($bindings.Count -ne 1 -or $bindings[0].LocalAddress -ne '127.0.0.1' -or $bindings[0].OwningProcess -ne $engine.Id) {
         throw 'Unexpected control listener.'
     }
-    Write-Output 'Capture, Mobile Hotspot, status, devices and loopback listener ready.'
+    $null = & $exe log tail
+    if ($LASTEXITCODE) { throw 'Log request failed.' }
+    $response = & $exe mode invalid strict
+    if ($LASTEXITCODE -ne 1 -or $response -ne '"invalid policy"') { throw 'Expected rejected policy change.' }
+    $request = [Net.HttpWebRequest]::Create('http://127.0.0.1:9090/api/status')
+    $request.Proxy = $null
+    $request.Timeout = 3000
+    try {
+        $request.GetResponse().Dispose()
+        throw 'Unauthenticated status request succeeded.'
+    } catch [Net.WebException] {
+        $denied = $_.Exception.Response
+        if (!$denied) { throw }
+        try { if ([int]$denied.StatusCode -ne 403) { throw 'Expected HTTP 403.' } }
+        finally { $denied.Dispose() }
+    }
+    Write-Output 'Capture, Mobile Hotspot, status, devices, logs, policy validation and loopback authentication passed.'
     if ($Interactive) {
         Write-Host "Temporary network $($session.ssid)  password $($session.password)"
         Write-Host 'Join from a second device. Verify blocked adult DNS via the gateway and 8.8.8.8, Google SafeSearch, Firefox DoH, WireGuard and OpenVPN. Check pc-hotspot log tail.'

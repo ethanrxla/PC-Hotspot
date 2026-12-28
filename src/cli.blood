@@ -1,7 +1,7 @@
 namespace hotspot
 
 priv fn run_api(listener: std.os.Fd, root: str, secret: str) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     scope {
         let stop = std.tasks.scope_token()
         provide { Control(root, secret) } {
@@ -10,7 +10,10 @@ priv fn run_api(listener: std.os.Fd, root: str, secret: str) -> bool
                     if stop.is_cancelled() { .Stop } else { .Continue }
                 })?
                 true
-            } catch { _ => false }
+            } catch { _ => {
+                std.sys.Stdio.eprintln("Loopback control server failed.")
+                false
+            } }
         }
     }
 }

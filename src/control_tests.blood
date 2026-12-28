@@ -18,9 +18,15 @@ test "device changes validate and persist canonical identities" {
 }
 
 test "control rejects DNS rebinding, foreign origins and missing tokens" {
-    let host = "127.0.0.1:9090"
-    assert authorized(host, "", "Bearer test", "test")
-    assert !authorized(host, "", "", "test")
-    assert !authorized(host, "https://example.com", "Bearer test", "test")
-    assert !authorized("example.com", "", "Bearer test", "test")
+    let headers = AdminHeaders { host: "127.0.0.1:9090", auth: "Bearer test" }
+    assert authorized(headers, "test")
+    assert !authorized(headers, "wrong")
+    headers.auth = ""
+    assert !authorized(headers, "test")
+    headers.auth = "Bearer test"
+    headers.origin = "https://example.com"
+    assert !authorized(headers, "test")
+    headers.origin = ""
+    headers.host = "example.com"
+    assert !authorized(headers, "test")
 }
