@@ -31,6 +31,9 @@ priv fn benchmark(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.St
         if inspect_tls(hello) is .Ready(h) && h.name == "fixture.example" { hits += 1 }
     }
     let parses = rate(start, 1000000)
-    std.sys.Stdio.eprintln("domains/s=$domains cache/s=$answers hellos/s=$parses rss_bytes=${Divert.rss()} hits=$hits feeds=${lists.rules.domains.len()}")
+    // Query the working set while the loaded snapshot is still in use.
+    let rss = Divert.rss()
+    let domain_feeds = lists.rules.domains.len()
+    std.sys.Stdio.eprintln("domains/s=$domains cache/s=$answers hellos/s=$parses rss_bytes=$rss hits=$hits feeds=${feeds().len()} domain_feeds=$domain_feeds")
     if hits >= 2000000 { 0 } else { 1 }
 }
