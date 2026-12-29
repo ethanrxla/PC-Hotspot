@@ -185,11 +185,23 @@ priv fn profiles_at(root: str) -> Option<Vec<Profile>> needs { std.sys.Fs } {
     .Some(std.json.decode<Vec<Profile>>(raw) ?? return .None)
 }
 
-priv struct AdminHeaders { host: str, origin: str = "", auth: str = "" }
+priv struct AdminHeaders { host: str, origin: str = "", auth: str = "", cookie: str = "" }
+
+// The browser keeps the token as an HttpOnly, SameSite=Strict cookie after one sign-in, so
+// the dashboard opens signed in. Page scripts cannot read it and other sites cannot send it.
+priv const COOKIE: str = "pch_admin"
+
+priv fn cookie_token(header: str) -> str {
+    for part in header.split(";") {
+        let item = part.trim()
+        if item.starts_with("$COOKIE=") { return item[COOKIE.len() + 1..].clone() }
+    }
+    ""
+}
 
 priv fn authorized(headers: AdminHeaders, token: str) -> bool {
     headers.host == "127.0.0.1:9090" && (headers.origin.is_empty() || headers.origin == "http://127.0.0.1:9090") &&
-        !token.is_empty() && headers.auth == "Bearer $token"
+        !token.is_empty() && (headers.auth == "Bearer $token" || cookie_token(headers.cookie) == token)
 }
 
 priv layer Control(root: str, token: str, win: str): http.App needs { Protection, std.sys.Process, std.sys.Fs, std.sys.Clock } {
@@ -233,7 +245,8 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
         if !authorized(AdminHeaders {
             host: req.header("host") ?? "",
             origin: req.header("origin") ?? "",
-            auth: req.header("authorization") ?? ""
+            auth: req.header("authorization") ?? "",
+            cookie: req.header("cookie") ?? ""
         }, token) {
             return http.Response.json(403, "local admin token required")
         }
@@ -250,7 +263,7 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
             1 => http.Response.json(200, Overview {
                 status: read_json("$root/status.json", Status {}),
                 counters: read_json("$root/counters.json", Counters {})
-            })
+            }).with_header("Set-Cookie", "$COOKIE=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")
             2 => http.Response.json(200, Devices {
                 clients: read_json<Vec<Client>>("$root/devices.json", []),
                 profiles: profiles_at(root) ?? []

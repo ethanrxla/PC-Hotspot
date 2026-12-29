@@ -378,6 +378,7 @@ priv fn network_page(s: State, mut v: ui.View<Msg>) {
                         button(mut v, "eye", if s.password_shown { "Hide" } else { "Show" }, 0, .ShowPassword)
                     }
                     txt(mut v, "h2", "Leave blank to keep the current passphrase. 8 to 63 printable characters. Stored with Windows DPAPI.", 12.0, ui.FACE_REGULAR, MUTED)
+                    if !s.wifi_error.is_empty() { txt(mut v, "werr", s.wifi_error, 13.0, ui.FACE_MEDIUM, EMBER) }
                     v.spacer("g2", .Fill, .Fixed(6.0))
                     txt(mut v, "l3", "Band and channel", 13.0, ui.FACE_MEDIUM, MUTED)
                     readonly(mut v, "band", "${if st.band.is_empty() { "Auto" } else { st.band.clone() }} \u{00B7} channel chosen by Windows", s.glass)

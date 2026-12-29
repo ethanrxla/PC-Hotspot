@@ -68,6 +68,7 @@ priv struct State {
     token: str = ""
     token_shown: bool = false
     login_error: str = ""
+    wifi_error: str = ""
     notice: str = ""
     drafts: Vec<Draft> = []
     mac: str = ""
@@ -233,6 +234,15 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         .Password(value) => s.password = unmask(s.password, value, s.password_shown)
         .ShowPassword => s.password_shown = !s.password_shown
         .Wifi => {
+            // Windows Mobile Hotspot uses WPA2-Personal, which only accepts 8 to 63
+            // printable characters. Say so here instead of letting the engine reject it.
+            let n = s.password.len()
+            s.wifi_error = if s.ssid.trim().is_empty() { "Enter a network name." }
+                else if s.ssid.trim().len() > 32 { "Network name is too long (32 bytes max)." }
+                else if n > 0 && n < 8 { "Passphrase is too short: WPA2 needs at least 8 characters." }
+                else if n > 63 { "Passphrase is too long: WPA2 allows at most 63 characters." }
+                else { "" }
+            if !s.wifi_error.is_empty() { return move cmds }
             let body = std.json.encode(Credentials { ssid: s.ssid.trim(), password: s.password.clone() })
             s.password = ""
             // The engine restarts the hotspot itself once the change is saved.
@@ -301,7 +311,7 @@ priv fn receive(mut s: State, id: u64, status: u32, body: str) {
     if status == 401 || status == 403 {
         s.online = false
         s.page = "Login"
-        s.login_error = "The engine rejected this token. Read admin.token again."
+        s.login_error = if s.token.is_empty() { "" } else { "The engine rejected this token. Read admin.token again." }
         return
     }
     match path {
@@ -326,6 +336,11 @@ priv fn receive(mut s: State, id: u64, status: u32, body: str) {
             if path == "route/tor-check" { s.tor_note = note }
             else if path == "routing/default" { s.route_note = note }
             else { s.notice = note }
+        }
+        "wifi" => {
+            if status == 0 { s.online = false }
+            s.wifi_error = if ok { "" } else { "The engine rejected this name or passphrase." }
+            s.notice = if ok { "Saved. Restarting the hotspot..." } else { "Request failed" }
         }
         "" => ()
         _ => {
@@ -363,4 +378,6 @@ priv fn boot(mut s: State, query: str) {
             }
         }
     }
+    // A browser that signed in before carries the engine's cookie: try it before asking.
+    if !s.demo && s.page == "Login" { send(mut s, "GET", "status", "") }
 }

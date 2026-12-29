@@ -74,6 +74,32 @@ test "login, polling and Job C replies go through the request queue" {
     let _ = cmds
 }
 
+test "hotspot form explains WPA2 limits and keeps the password when left blank" {
+    let s = State { token: "t", online: true }
+    let cmds = ui.Cmds.new<Msg>()
+    s.ssid = "Home"
+    s.password = "short"
+    cmds = on(mut s, .Wifi, move cmds)
+    assert s.wifi_error.contains("at least 8") && take(mut s).is_none()
+    s.password = ""
+    cmds = on(mut s, .Wifi, move cmds)
+    assert s.wifi_error.is_empty()
+    let .Some(save) = take(mut s) else { assert false; return }
+    assert save.path == "wifi" && save.body.contains("\"password\":\"\"")
+    receive(mut s, save.id, 400, "")
+    assert s.wifi_error.contains("rejected")
+    let _ = cmds
+}
+
+test "a remembered sign-in is tried before showing the token form" {
+    let s = State {}
+    boot(mut s, "")
+    let .Some(probe) = take(mut s) else { assert false; return }
+    assert probe.path == "status" && probe.token.is_empty()
+    receive(mut s, probe.id, 403, "")
+    assert s.page == "Login" && s.login_error.is_empty()
+}
+
 test "demo mode never queues requests and moves the traffic chart" {
     let s = State {}
     boot(mut s, "?demo")

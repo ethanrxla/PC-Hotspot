@@ -31,6 +31,19 @@ test "control rejects DNS rebinding, foreign origins and missing tokens" {
     assert !authorized(headers, "test")
 }
 
+test "a remembered sign-in cookie authorizes only the current token" {
+    let headers = AdminHeaders { host: "127.0.0.1:9090", cookie: "theme=dark; pch_admin=test" }
+    assert authorized(headers, "test")
+    assert !authorized(headers, "other")
+    headers.cookie = "pch_admin="
+    assert !authorized(headers, "")
+    headers.cookie = "xpch_admin=test"
+    assert !authorized(headers, "test")
+    headers.cookie = "pch_admin=test"
+    headers.origin = "https://example.com"
+    assert !authorized(headers, "test")
+}
+
 test "aliases are stored on device profiles and validated" {
     let p: Vec<Profile> = []
     let mac = "02:00:00:00:00:0c"

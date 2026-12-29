@@ -73,8 +73,17 @@ priv fn run_engine(root: str) -> u8
     }
     let listener = http.listen(9090) ?? return 1
     defer std.sys.Net.close_quiet(move listener)
-    let token = std.enc.hex_str(std.sys.Random.bytes(32) ?? return 1)
-    std.sys.Fs.write_atomic("$root/admin.token", token) ?? return 1
+    // Keep the token across restarts so a signed-in browser stays signed in.
+    let token = (std.sys.Fs.read_text("$root/admin.token") ?? "").trim()
+    let valid = token.len() == 64
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { valid = false }
+    }
+    if !valid {
+        token = std.enc.hex_str(std.sys.Random.bytes(32) ?? return 1)
+        std.sys.Fs.write_atomic("$root/admin.token", token) ?? return 1
+    }
     let win = std.sys.Env.var("SystemRoot") ?? return 1
     let _ = update_lists(root, false, win)
     let snapshots = std.sync.Channel.new<Lists>(1)
