@@ -43,7 +43,6 @@ priv fn feeds() -> Vec<Feed> {
         Feed { name: "stevenblack-sinfonietta", url: "$sb/sinfonietta/hosts", minimum: 10000 },
         Feed { name: "stevenblack-sinfonietta-snuff", url: "$sb/sinfonietta-snuff/hosts", minimum: 5 },
         Feed { name: "stevenblack-tiuxo", url: "$sb/tiuxo/hosts", minimum: 50 },
-        Feed { name: "x4b-datacenter", url: "$x4/datacenter/ipv4.txt", minimum: 10000, ip: true },
         Feed { name: "x4b-vpn", url: "$x4/vpn/ipv4.txt", minimum: 3000, ip: true },
         Feed { name: "tor-exits", url: "https://check.torproject.org/torbulkexitlist", minimum: 100, ip: true },
         Feed { name: "hagezi-doh", url: "$hz/ips/doh.txt", minimum: 300, ip: true },

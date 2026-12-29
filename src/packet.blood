@@ -72,9 +72,25 @@ priv fn packet(data: [u8]) -> Option<Packet> {
 
 priv enum Action { Pass, Stop(str), Dns, Tls }
 
+// Tailscale always works, even with VPN blocking on: its CGNAT and ULA
+// tailnet ranges, its own 192.200.0.0/24 services and direct WireGuard
+// on UDP 41641. DERP relays sit on ordinary hosting ranges, which are no
+// longer blocked wholesale.
+priv fn tailscale(p: Packet) -> bool {
+    let dst = p.key.dst
+    if p.proto == 17 && (p.key.port == 41641 || p.key.sport == 41641) { return true }
+    if dst.starts_with("192.200.0.") || dst.starts_with("fd7a:115c:a1e0:") { return true }
+    if !dst.starts_with("100.") { return false }
+    let rest = dst[4..]
+    let end = std.bytes.find_byte(rest, 0, rest.len(), '.')
+    let second = std.num.parse_u64(rest[..end]) ?? return false
+    second >= 64 && second < 128
+}
+
 priv fn classify(p: Packet, device: DevicePolicy, rules: Rules, doh: Rules) -> Action {
     let port = p.key.port
     if port == 9090 { return .Stop("control") }
+    if tailscale(p) { return .Pass }
     if device.mode == "off" { return .Pass }
     if p.proto == 50 || p.proto == 47 { return .Stop("vpn-protocol") }
     if port == 53 { return .Dns }

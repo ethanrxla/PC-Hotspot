@@ -26,6 +26,25 @@ test "bypass ports, exemptions, control and strict defaults" {
     assert classify(test_packet(80), filtered, r, doh) is .Stop(s) && s == "Tor"
 }
 
+priv fn ts_packet(dst: str, port: u16, proto: u8) -> Packet {
+    Packet { key: FlowKey { src: "192.168.137.9", dst: dst.clone(), sport: 40000, port }, proto, offset: 40 }
+}
+
+test "Tailscale passes even when VPN blocking or strict mode would stop it" {
+    let r = Rules {}
+    assert add_list(mut r, "x4b-vpn", true, "100.64.0.0/10\n192.200.0.0/24\n198.51.100.0/24") == 3
+    let strict = DevicePolicy { mode: "strict" }
+    assert classify(ts_packet("100.100.100.100", 53, 17), strict, r, Rules {}) is .Pass
+    assert classify(ts_packet("100.127.1.2", 443, 17), strict, r, Rules {}) is .Pass
+    assert classify(ts_packet("192.200.0.103", 443, 6), strict, r, Rules {}) is .Pass
+    assert classify(ts_packet("fd7a:115c:a1e0::1", 443, 6), strict, r, Rules {}) is .Pass
+    assert classify(ts_packet("198.51.100.4", 41641, 17), strict, r, Rules {}) is .Pass
+    assert classify(ts_packet("100.128.0.1", 80, 6), strict, r, Rules {}) is .Stop(_)
+    assert classify(ts_packet("100.63.0.1", 80, 6), strict, r, Rules {}) is .Stop(_)
+    assert classify(ts_packet("198.51.100.4", 443, 6), strict, r, Rules {}) is .Stop(s) && s == "x4b-vpn"
+    assert classify(ts_packet("198.51.100.4", 41641, 6), strict, r, Rules {}) is .Stop(_)
+}
+
 test "IPv4 SYN reset and UDP DNS reply swap endpoints" {
     let syn: Vec<u8> = [69,0,0,40,0,0,0,0,64,6,0,0,192,0,2,7,198,51,100,9,
         156,64,1,187,255,255,255,255,0,0,0,0,80,2,0,0,0,0,0,0]

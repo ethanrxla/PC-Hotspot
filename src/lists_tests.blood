@@ -68,7 +68,8 @@ test "adblock list requires a complete published count and valid conversions" {
 
 test "feed catalog uses unique HTTPS sources and positive acceptance floors" {
     let all = feeds()
-    assert all.len() == 13
+    assert all.len() == 12
+    for f in all { assert f.name != "x4b-datacenter" }
     for i in 0..all.len() {
         assert all[i].url.starts_with("https://")
         assert all[i].minimum > 0
