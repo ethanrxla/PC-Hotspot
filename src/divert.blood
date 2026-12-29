@@ -1,6 +1,15 @@
 namespace hotspot
 
 priv extern service Divert {
+    fn tor_start(root: std.ffi.CStr, socks: u16, dns: u16) -> i32 = "pc_tor_start"
+    fn tor_stop() = "pc_tor_stop"
+    fn tor_read(mut data: [u8], pct: i32) -> i32 = "pc_tor_read"
+    fn tor_socket(port: u16) -> u64 = "pc_tor_socket"
+    fn tor_write(fd: u64, data: [u8]) -> i32 = "pc_tor_write"
+    fn tor_recv(fd: u64, mut data: [u8]) -> i32 = "pc_tor_recv"
+    fn tor_close(fd: u64) = "pc_tor_close"
+    fn tor_poll(active: i32) = "pc_tor_poll"
+    fn queued_reply(mut packet: [u8], index: u32) -> i32 = "pc_queued_reply"
     fn rss() -> u64 = "pc_rss"
     fn pid() -> u32 = "pc_pid"
     fn watch() -> i32 = "pc_watch"

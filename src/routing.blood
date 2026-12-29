@@ -117,9 +117,8 @@ priv fn wg_endpoint(conf: str) -> str {
     ""
 }
 
-priv fn route_options(root: str) -> RouteOptions needs { std.sys.Fs } {
-    let o = read_json("$root/tor.json", RouteOptions {})
-    let out = RouteOptions { tor: o.tor, tor_note: o.tor_note.clone() }
+priv fn route_options(root: str) -> RouteOptions needs { Protection, std.sys.Fs } {
+    let out = tor_options(Protection.tor_status())
     let dir = "$root/wg"
     if (std.sys.Fs.exists(dir) ?? false) {
         let entries = std.sys.Fs.list(dir) ?? []
@@ -311,7 +310,7 @@ priv fn page_portal(view: PortalView, note: str) -> str {
         let desc = wg_desc
         body.push(option_html(route, "vpn", "WireGuard \u{2014} ${p.name}", desc, view.options.wg_ready, current == route))
     }
-    let tor_desc = if view.options.tor { "Maximum anonymity. Slower speeds. Exit nodes may vary." } else { view.options.tor_note.clone() }
+    let tor_desc = if view.options.tor { "Filtered TCP and DNS through Tor. Tailscale stays direct. Other UDP is blocked." } else { view.options.tor_note.clone() }
     body.push(option_html("tor", "tor", "Tor \u{2014} Anonymous", tor_desc, view.options.tor, current == "tor"))
     body.push("<button type=\"submit\" class=\"submit\">Connect \u{2192}</button>\n</form>\n")
     body.push("<p class=\"footer\">Adult content stays filtered on every route. Change this anytime at $PORTAL_URL</p>\n")
@@ -341,7 +340,7 @@ priv fn page_wait() -> str {
 // Admin API (loopback only, token protected): /api/route, /api/routing/default, /api/route/tor-check.
 
 priv fn routing_request(mut req: http.Request, root: str, win: str) -> http.Response
-    needs { std.sys.Fs, std.sys.Process } {
+    needs { Protection, std.sys.Fs, std.sys.Process } {
     match req.route_id {
         17 => {
             let input = req.json<Change>() ?? return http.Response.json(400, "expected mac and value")
@@ -380,7 +379,7 @@ priv fn tor_check(options: RouteOptions, win: str) -> http.Response needs { std.
     if !options.tor { return http.Response.json(503, options.tor_note.clone()) }
     let curl = std.sys.command(std.path.join(win, "System32/curl.exe"))
     curl.args = ["--disable", "--fail", "--silent", "--max-time", "40", "--proto", "=https",
-        "--socks5-hostname", "127.0.0.1:$TOR_SOCKS", "--url", "https://check.torproject.org/api/ip"]
+        "--noproxy", "", "--socks5-hostname", "127.0.0.1:$TOR_SOCKS", "--url", "https://check.torproject.org/api/ip"]
     curl.timeout_ns = 45_000_000_000
     let .Ok(result) = try std.sys.run_bytes(curl, 4096) else { return http.Response.json(502, "Tor check failed to run") }
     if result.status != .Code(0) { return http.Response.json(502, "check.torproject.org unreachable through Tor") }
@@ -389,4 +388,4 @@ priv fn tor_check(options: RouteOptions, win: str) -> http.Response needs { std.
     if check.is_tor { http.Response.json(200, "Tor OK: exit ${check.ip}") } else { http.Response.json(502, "Traffic is NOT using Tor") }
 }
 
-priv const TOR_SOCKS: u16 = 9050
+priv const TOR_SOCKS: u16 = 39050
