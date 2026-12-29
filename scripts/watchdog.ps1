@@ -72,6 +72,14 @@ function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
             $reason = 'Engine heartbeat expired'
             if (!(Test-EngineHeartbeat $Engine $heartbeat)) { break }
             $reason = 'Mobile Hotspot turned off'
+            if ($Manager.TetheringOperationalState -eq 'Off') {
+                Write-HotspotJson $devices @()
+                if ($Engine.WaitForExit(2000) -or !(Test-EngineHeartbeat $Engine $heartbeat)) { break }
+                Start-MobileHotspot $Manager $session
+                $index = 0
+                $waiting.Restart()
+                continue
+            }
             if ($Manager.TetheringOperationalState -ne 'On') { break }
             $reason = 'Unexpected ICS adapter or subnet'
             $current = Get-HotspotIndex
