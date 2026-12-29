@@ -4,7 +4,12 @@ PC-Hotspot monitors devices connected to Windows Mobile Hotspot. Tell users befo
 
 ## Build
 
-Use 64-bit Windows 11, a Mobile Hotspot capable Wi-Fi adapter, Ethernet uplink, Direct3D 12, Blood 0.0.26, LLVM with lld-link and wasm-ld, MSVC Build Tools and Windows SDK. Blood for Windows is experimental. Use a trusted checkout of [Blood](https://github.com/anomalyco/blood) for its browser host modules. Run from the project root in PowerShell.
+Use 64-bit Windows 11, a Mobile Hotspot capable Wi-Fi adapter, Ethernet uplink, Direct3D 12, Blood 0.0.26, LLVM with lld-link and wasm-ld, MSVC Build Tools and Windows SDK. Blood for Windows is experimental. The dashboard's `ui` and `ui.web` packages come from the fork [ethanrxla/blood](https://github.com/ethanrxla/blood) (branch `ui/text-selection`, [PR](https://github.com/ethanrxla/blood/pull/1)), which adds text selection and copy to Blood's UI on top of 0.0.26. `dashboard/package.blood` pins them with `.Git { url, rev, path }` and `package.lock` records the commit. The browser host JS (`build/web/*.js`) must come from a checkout of that same commit. Run from the project root in PowerShell.
+
+```powershell
+git clone -b ui/text-selection https://github.com/ethanrxla/blood D:\agent-wt\blood-select
+git -C D:\agent-wt\blood-select checkout <rev from dashboard/package.blood>
+```
 
 ```powershell
 $env:Path = "D:\Blood\bin;D:\LLVM\bin;$env:Path"
@@ -25,7 +30,7 @@ blood lint
 blood build dashboard.main -o ..\build\dashboard.exe
 blood build --target wasm32-unknown-unknown --emit cdylib -o ..\build\web\surface.wasm
 Pop-Location
-.\scripts\web-assets.ps1 -BloodSource D:\tools\blood
+.\scripts\web-assets.ps1 -BloodSource D:\agent-wt\blood-select
 .\build\dashboard.exe --demo
 ```
 
@@ -59,6 +64,8 @@ Settings enables or disables the installed SYSTEM task. Remove it with `scripts\
 ## Dashboard
 
 The dashboard is a Blood port of the original Python templates: Overview, Devices, Traffic, Requests, Network Settings and Routing Settings, plus the captive portal, its done page and the token sign-in. All pages, state, requests, the Traffic chart geometry, the WebGL2 shaders and the animated background are Blood (`dashboard/*.blood`). The browser build compiles the same view code to `surface.wasm`; `web/bridge.js` only passes bytes, makes the fetches Blood queues and issues the WebGL2 draw calls. The native window (`build\dashboard.exe`) uses the same view code. Use `--demo --page=traffic` or `/?demo&page=traffic` to open a page (`devices`, `traffic`, `requests`, `network`, `settings`, `portal`, `login`).
+
+In the browser you can select dashboard text such as Requests rows, device names, IPs and domains. Drag to select, double-click for a word, triple-click for a whole cell, Ctrl+A to select everything and Escape to clear. Copy with Ctrl+C or by right-clicking the selection and choosing Copy. Selection and highlighting are done in Blood (`ui.TextSelect` in the fork). JavaScript only measures glyph widths and writes the copied text to the clipboard.
 
 Windows Mobile Hotspot does not report per-device signal or download bytes, and apps cannot set its channel. Those cells show a dash. Per-device upload bytes come from the engine's packet counters, hotspot totals and throughput from the ICS adapter statistics. Tor, WireGuard and captive-portal routing arrive with Job C: their controls call `/api/route`, `/api/routing/default`, `/api/route/tor-check` and `/api/portal/choose`, which answer 501 until then. Claude analysis is Phase 2. The portal page is built and testable with `/?demo&portal`, but the engine does not serve it to hotspot clients yet.
 

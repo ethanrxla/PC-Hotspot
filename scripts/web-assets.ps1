@@ -1,4 +1,6 @@
-param([string]$BloodSource = 'D:\tools\blood')
+# Copies pkg/ui/web's JS from a checkout of the Blood fork commit dashboard/package.blood pins
+# (ethanrxla/blood ui/text-selection), patched to load web/bridge.js.
+param([string]$BloodSource = 'D:\agent-wt\blood-select')
 $ErrorActionPreference = 'Stop'
 $dest = Join-Path (Split-Path -Parent $PSScriptRoot) 'build\web'
 $null = New-Item $dest -ItemType Directory -Force
