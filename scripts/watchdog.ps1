@@ -53,7 +53,10 @@ function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
     $status = Join-Path $Path 'status.json'
     $reason = 'Hotspot initialization failed'
     try {
-        Stop-MobileHotspot $Manager
+        # Keep a hotspot that is already on: Windows sets up its internet sharing
+        # when sharing starts, and that setup fails once the packet driver is loaded.
+        $adopt = $Manager.TetheringOperationalState -eq 'On'
+        if (!$adopt) { Stop-MobileHotspot $Manager }
         Write-HotspotJson $devices @()
         Write-HotspotJson $status (Get-HotspotStatus $Manager 0 'Starting')
         $vendors = Import-HotspotVendors
@@ -62,7 +65,7 @@ function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
             $reason = 'Engine not ready'
             throw $reason
         }
-        Start-MobileHotspot $Manager $session
+        if (!$adopt) { Start-MobileHotspot $Manager $session }
 
         $waiting = [Diagnostics.Stopwatch]::StartNew()
         $index = 0
