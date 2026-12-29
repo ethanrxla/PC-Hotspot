@@ -50,7 +50,7 @@ test "masked fields keep the secret and show bullets" {
     assert unmask("abc", "xyz", true) == "xyz"
 }
 
-test "login, polling and Job C replies go through the request queue" {
+test "login, polling and routing replies go through the request queue" {
     let s = State {}
     let cmds = on(mut s, .Token("tok"), ui.Cmds.new<Msg>())
     cmds = on(mut s, .Login, move cmds)
@@ -65,8 +65,17 @@ test "login, polling and Job C replies go through the request queue" {
     s.page = "Routing"
     cmds = on(mut s, .TorCheck, move cmds)
     let .Some(tor) = take(mut s) else { assert false; return }
-    receive(mut s, tor.id, 501, "\"Routing arrives with Job C\"")
-    assert s.tor_note == JOB_C
+    receive(mut s, tor.id, 503, "\"Tor is not installed.\"")
+    assert s.tor_note == "Tor is not installed."
+    cmds = on(mut s, .Route("02:00:00:00:00:01", "normal"), move cmds)
+    cmds = on(mut s, .Apply("02:00:00:00:00:01"), move cmds)
+    let .Some(alias) = take(mut s) else { assert false; return }
+    let .Some(_) = take(mut s) else { assert false; return }
+    let .Some(route) = take(mut s) else { assert false; return }
+    assert alias.path == "alias" && route.path == "route" && route.body.contains("\"value\":\"normal\"")
+    receive(mut s, route.id, 409, "\"Add a WireGuard profile\"")
+    assert s.notice == "Add a WireGuard profile"
+    s.queue = []
     cmds = on(mut s, .Refresh, move cmds)
     let .Some(again) = take(mut s) else { assert false; return }
     receive(mut s, again.id, 403, "")
@@ -107,7 +116,7 @@ test "demo mode never queues requests and moves the traffic chart" {
     let cmds = on(mut s, .Tick, ui.Cmds.new<Msg>())
     cmds = on(mut s, .Restart, move cmds)
     cmds = on(mut s, .SaveRouting, move cmds)
-    assert s.queue.is_empty() && s.route_note == JOB_C
+    assert s.queue.is_empty() && s.route_note == DEMO
     assert s.data.traffic.samples[s.data.traffic.samples.len() - 1].ts == before + 2
     let _ = cmds
 }
