@@ -94,6 +94,11 @@ priv fn route_classify(p: Packet, device: DevicePolicy, route: str, lists: Lists
     if p.key.port == 9090 { return .Stop("control") }
     if tailscale(p) || !ip_rule(lists.derp, p.key.dst).is_empty() { return .Pass }
     if p.proto == 6 && p.key.port == 80 && p.key.dst == GATEWAY_IP { return .Portal }
+    if route.starts_with("wg:") {
+        if wg_dhcp(p) { return .Pass }
+        if p.key.src.contains(":") || (p.proto != 6 && p.proto != 17) { return .Stop("wg-unsupported") }
+        if p.key.port == 53 { return .Dns }
+    }
     if route == "portal" {
         if p.key.port == 53 && device.mode != "off" { return .Dns }
         if p.proto == 6 && p.key.port == 80 { return .Portal }

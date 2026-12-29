@@ -13,7 +13,7 @@ priv const PORTAL_URL: str = "http://192.168.137.1/portal"
 priv struct RoutingSettings { new_devices: str = "portal" }
 
 @derive(std.Json)
-priv struct WgProfile { name: str, endpoint: str = "" }
+priv struct WgProfile { name: str, endpoint: str = "", ready: bool = false, note: str = "Connecting" }
 
 // What the sign-in page and the admin UI may offer right now.
 @derive(std.Json)
@@ -58,7 +58,10 @@ priv fn canonical_route(value: str, options: RouteOptions) -> str {
 priv fn route_available(route: str, options: RouteOptions) -> bool {
     if route == "portal" || route == "normal" { return true }
     if route == "tor" { return options.tor }
-    route.starts_with("wg:") && options.wg_ready
+    for p in options.wg {
+        if route == "wg:${p.name}" { return p.ready }
+    }
+    false
 }
 
 // Saved choice beats the default. An unidentified device (no MAC yet) gets the default.
@@ -117,22 +120,10 @@ priv fn wg_endpoint(conf: str) -> str {
     ""
 }
 
-priv fn route_options(root: str) -> RouteOptions needs { std.sys.Fs } {
+priv fn route_options(root: str) -> RouteOptions needs { std.sys.Fs, std.sys.Clock } {
     let o = read_json("$root/tor.json", RouteOptions {})
     let out = RouteOptions { tor: o.tor, tor_note: o.tor_note.clone() }
-    let dir = "$root/wg"
-    if (std.sys.Fs.exists(dir) ?? false) {
-        let entries = std.sys.Fs.list(dir) ?? []
-        for entry in entries {
-            let name = entry.name
-            if !name.ends_with(".conf") { continue }
-            let base = name[..name.len() - 5].clone()
-            if !wg_name_ok(base) || out.wg.len() >= 16 { continue }
-            let conf = std.sys.Fs.read_text("$dir/$name") ?? ""
-            out.wg.push(WgProfile { name: base, endpoint: wg_endpoint(conf) })
-        }
-    }
-    out.wg_note = if out.wg.is_empty() { "Add a WireGuard profile" } else { "WireGuard steering is not built yet" }
+    wg_options(root, mut out)
     out
 }
 
@@ -299,17 +290,19 @@ priv fn page_portal(view: PortalView, note: str) -> str {
     let name = if view.ssid.is_empty() { "PC-Hotspot" } else { view.ssid.clone() }
     let current = if view.route.is_empty() || view.route == "portal" { "normal" } else { view.route.clone() }
     let body = "<div class=\"logo\">((\u{25CF}))</div>\n<h1>${esc(name)}</h1>\n<p class=\"sub\">Choose how your connection is routed</p>\n"
+    if current.starts_with("wg:") && !route_available(current, view.options) {
+        body.push("<p class=\"note\">WireGuard paused. ${esc(wg_reason(current, view.options))}</p>")
+    }
     if !note.is_empty() { body.push("<p class=\"note\">${esc(note)}</p>\n") }
     body.push("<form method=\"POST\" action=\"/portal/choose\">\n")
     body.push(option_html("normal", "normal", "Direct \u{2014} No VPN", "Connect directly to the internet. Fastest speed.", true, current == "normal"))
     if view.options.wg.is_empty() {
         body.push(option_html("vpn", "vpn", "WireGuard VPN", view.options.wg_note, false, false))
     }
-    let wg_desc = if view.options.wg_ready { "All your traffic encrypted and routed through this WireGuard profile." } else { view.options.wg_note.clone() }
     for p in view.options.wg {
         let route = "wg:${p.name}"
-        let desc = wg_desc
-        body.push(option_html(route, "vpn", "WireGuard \u{2014} ${p.name}", desc, view.options.wg_ready, current == route))
+        let desc = if p.ready { "Filtered through WireGuard. Tailscale stays direct." } else { p.note.clone() }
+        body.push(option_html(route, "vpn", "WireGuard \u{2014} ${p.name}", desc, p.ready, current == route))
     }
     let tor_desc = if view.options.tor { "Maximum anonymity. Slower speeds. Exit nodes may vary." } else { view.options.tor_note.clone() }
     body.push(option_html("tor", "tor", "Tor \u{2014} Anonymous", tor_desc, view.options.tor, current == "tor"))
@@ -341,7 +334,7 @@ priv fn page_wait() -> str {
 // Admin API (loopback only, token protected): /api/route, /api/routing/default, /api/route/tor-check.
 
 priv fn routing_request(mut req: http.Request, root: str, win: str) -> http.Response
-    needs { std.sys.Fs, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match req.route_id {
         17 => {
             let input = req.json<Change>() ?? return http.Response.json(400, "expected mac and value")
@@ -349,7 +342,7 @@ priv fn routing_request(mut req: http.Request, root: str, win: str) -> http.Resp
             let route = canonical_route(input.value, options)
             if route.is_empty() { return http.Response.json(400, "unknown route") }
             if !route_available(route, options) {
-                let why = if route == "tor" { options.tor_note.clone() } else { options.wg_note.clone() }
+                let why = if route == "tor" { options.tor_note.clone() } else { wg_reason(route, options) }
                 return http.Response.json(409, why)
             }
             let .Some(profiles) = profiles_at(root) else { return http.Response.json(500, "cannot read profiles") }

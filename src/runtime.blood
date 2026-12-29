@@ -37,6 +37,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 e.profiles = profiles_at(root) ?? return false
                 e.clients = read_json<Vec<Client>>("$root/devices.json", [])
                 e.new_devices = routing_settings(root).new_devices
+                wg_refresh(root, mut e.wg, now)?
                 e.options = route_options(root)
                 e.ssid = read_json("$root/status.json", Status {}).ssid
                 traffic_tick(mut e.traffic, read_json("$root/status.json", Status {}), e.clients, now)
@@ -45,6 +46,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 std.sys.Fs.write_atomic("$root/heartbeat.txt", owner)?
                 if Divert.watch() == 0 { return false }
             }
+            wg_drain(mut e.wg, e.clients, e.profiles, e.new_devices, e.options, mut buffer, now)
             let n = Divert.receive(mut buffer, mut index, mut layer)
             if n < 0 { return false }
             if n > 0 && !dispatch(root, mut e, lists, mut buffer[..n.to_u64()], layer, index)? { return false }

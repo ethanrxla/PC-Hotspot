@@ -1,0 +1,61 @@
+namespace hotspot
+
+test "WireGuard selection is per peer and an unavailable saved peer stays isolated" {
+    let options = RouteOptions { wg_ready: true, wg: [
+        WgProfile { name: "up", ready: true },
+        WgProfile { name: "down", note: "Connecting" }
+    ] }
+    assert route_available("wg:up", options)
+    assert !route_available("wg:down", options)
+    assert !route_available("wg:missing", options)
+    let missing = Engine { new_devices: "vpn" }
+    assert wg_device_route(missing, "", rt_packet("192.0.2.1", 53, 17)) == "wg:"
+    let route = effective_route("wg:missing", "normal", options)
+    assert wg_steer(route, rt_packet("198.51.100.1", 80, 6), Lists {})
+    assert !wg_steer("normal", rt_packet("198.51.100.1", 80, 6), Lists {})
+    let html = page_portal(PortalView { mac: "", options }, "")
+    assert html.contains("value=\"wg:down\" disabled") && html.contains("Connecting")
+    assert !html.contains("value=\"wg:up\" disabled")
+}
+
+test "WireGuard keeps filtering before encryption and Tailscale direct" {
+    let lists = rt_lists()
+    let d = DevicePolicy {}
+    let route = "wg:lab"
+    let web = rt_packet("198.51.100.1", 443, 6)
+    assert route_classify(web, d, route, lists) is .Tls
+    assert wg_steer(route, web, lists)
+    assert route_classify(rt_packet("198.51.100.1", 51820, 17), d, route, lists) is .Stop(_)
+    assert route_classify(rt_packet("198.51.100.1", 443, 17), d, route, lists) is .Stop(_)
+    assert route_classify(rt_packet("203.0.113.5", 80, 6), d, route, lists) is .Stop(_)
+    assert route_classify(rt_packet("198.51.100.1", 53, 17), DevicePolicy { mode: "off" }, route, lists) is .Dns
+    let v6 = rt_packet("2001:db8::1", 53, 17)
+    v6.key.src = "2001:db8::2"
+    assert route_classify(v6, d, route, lists) is .Stop(_)
+    for p in [rt_packet("100.64.0.1", 443, 6), rt_packet("198.51.100.1", 41641, 17)] {
+        assert route_classify(p, d, route, lists) is .Pass
+        assert !wg_steer(route, p, lists)
+    }
+}
+
+test "WireGuard NAT separates clients and clamps the SYN MSS" {
+    let wire: Vec<u8> = [69,0,0,44,0,0,0,0,64,6,0,0,192,0,2,7,198,51,100,9,
+        156,64,1,187,0,0,0,1,0,0,0,0,96,2,0,0,0,0,0,0,2,4,5,180]
+    let p = packet(wire) ?? test_packet(0)
+    assert wg_mss(mut wire, p, 1320) && read16(wire, 42) == 1280
+    wire[41] = 8
+    assert !wg_mss(mut wire, p, 1320)
+    let t = WgTunnel { name: "lab" }
+    let first = wg_port(mut t, p, "one", 1, 1, .None)
+    assert first != 0 && wg_port(mut t, p, "one", 1, 2, .None) == first
+    assert wg_port(mut t, p, "two", 2, 2, .None) != first
+    assert t.flows.len() == 2
+    let back = reply(wire, p, 18, 2, 2, [])
+    back.put_u16_be(22, first)
+    let inbound = packet(back) ?? test_packet(0)
+    assert !wg_return(t.flows[1], inbound, mut back, t.mtu)
+    assert wg_return(t.flows[0], inbound, mut back, t.mtu)
+    assert read16(back, 22) == p.key.sport && std.bytes.load_u32_be(back, 16) == 1
+    p.flags = 16
+    assert wg_port(mut t, p, "new", 3, 3, .None) == 0
+}

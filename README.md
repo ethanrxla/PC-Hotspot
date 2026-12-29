@@ -17,6 +17,8 @@ $env:BLOOD_CC = 'D:\LLVM\bin\clang.exe'
 $env:TEMP = $env:TMP = 'D:\blood-cache'
 New-Item -ItemType Directory -Force $env:TEMP,build\web | Out-Null
 .\scripts\fetch-deps.ps1
+# Optional WireGuard transport, requires Rust stable x64 MSVC and Cargo
+.\scripts\fetch-deps.ps1 -WireGuard
 $env:BLOOD_DB = 'D:\blood-cache\engine'
 blood test
 blood check
@@ -67,7 +69,7 @@ The dashboard is a Blood port of the original Python templates: Overview, Device
 
 In the browser you can select dashboard text such as Requests rows, device names, IPs and domains. Drag to select, double-click for a word, triple-click for a whole cell, Ctrl+A to select everything and Escape to clear. Copy with Ctrl+C or by right-clicking the selection and choosing Copy. Selection and highlighting are done in Blood (`ui.TextSelect` in the fork). JavaScript only measures glyph widths and writes the copied text to the clipboard.
 
-Windows Mobile Hotspot does not report per-device signal or download bytes, and apps cannot set its channel. Those cells show a dash. Per-device upload bytes come from the engine's packet counters, hotspot totals and throughput from the ICS adapter statistics. Tor, WireGuard and captive-portal routing arrive with Job C: their controls call `/api/route`, `/api/routing/default`, `/api/route/tor-check` and `/api/portal/choose`, which answer 501 until then. Claude analysis is Phase 2. The portal page is built and testable with `/?demo&portal`, but the engine does not serve it to hotspot clients yet.
+Windows Mobile Hotspot does not report per-device signal or download bytes, and apps cannot set its channel. Those cells show a dash. Per-device upload bytes come from the engine's packet counters, hotspot totals and throughput from the ICS adapter statistics. WireGuard profile setup and verification are described in [WireGuard routing](docs/wireguard.md).
 
 | | |
 |---|---|
@@ -85,4 +87,4 @@ New clients use filtered mode. Per-device allows take priority over denies. Stri
 
 Only clients on this PC hotspot are covered. Keep the Xfinity Wi-Fi password private. No packet flag identifies adult content. Disguised VPNs over 443, cellular data and content on allowed sites can bypass these controls. Use Screen Time, Family Link or Microsoft Family on devices too.
 
-See [verification and benchmark procedure](notes/engine-verification.md). Full-list throughput and RSS are pending verification. Python performance was not compared. [Last Python version](https://github.com/ethanrxla/PC-Hotspot/commit/c2be861). Phase 2 covers Tor and WireGuard routing, the Discord bot and AI traffic analysis.
+See [verification and benchmark procedure](notes/engine-verification.md). Full-list throughput and RSS are pending verification. Python performance was not compared. [Last Python version](https://github.com/ethanrxla/PC-Hotspot/commit/c2be861). Phase 2 covers Tor routing, the Discord bot and AI traffic analysis.

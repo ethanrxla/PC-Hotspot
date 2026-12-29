@@ -1,6 +1,7 @@
 namespace hotspot
 
 priv struct Engine {
+    wg: Vec<WgTunnel> = []
     cache: Resolver = Resolver {}
     streams: Vec<Stream> = []
     counters: Counters = Counters {}
@@ -45,6 +46,11 @@ priv fn answer_dns(root: str, mut e: Engine, rules: Rules, device: DevicePolicy,
     let d = decide(rules, device, q.name)
     if !d.blocked && (q.kind == 64 || q.kind == 65) { d.rule = "strip-https-svcb" }
     record(root, mut e.counters, mac, p, "dns", q.name, d)?
+    let route = wg_device_route(e, mac, p)
+    if route.starts_with("wg:") && !d.blocked && q.kind != 64 && q.kind != 65 {
+        wg_dns(mut e.wg, route, mac, p, wire, q, d.target, ack, seconds())
+        return true
+    }
     let answer = if d.blocked { dns_block(q, d.rule == "canary") } else { resolve(mut e.cache, q, d.target) }
     if p.proto == 17 {
         if answer.len() > q.udp_size.to_u64() { answer = dns_truncated(q) }
@@ -105,10 +111,11 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
     let mac = identity(e.clients, p.key.src)
     count_upload(mut e.traffic, mac, wire.len())
     let device = profile_for(e.profiles, mac)
-    let route = effective_route(saved_route(e.profiles, mac), e.new_devices, e.options)
+    let route = wg_device_route(e, mac, p)
+    let tunnel = wg_steer(route, p, lists)
     let portal = false
     match route_classify(p, device, route, lists) {
-        .Pass => return Divert.send(mut wire, 0) != 0
+        .Pass => return wg_forward(mut e.wg, route, tunnel, mac, mut wire, seconds())
         .Stop(rule) => {
             // A device on the sign-in page retries constantly: don't flood the request log.
             if rule != "portal" { record(root, mut e.counters, mac, p, "transport", p.key.dst, Decision { rule, blocked: true })? }
@@ -126,7 +133,7 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
     let pos = find_stream(e.streams, p.key, layer, index, mac)
     if p.flags & 4 != 0 {
         if pos < e.streams.len() { let _ = e.streams.swap_remove(pos) ?? return false }
-        return dns || Divert.send(mut wire, 0) != 0
+        return dns || wg_forward(mut e.wg, route, tunnel, mac, mut wire, seconds())
     }
     let syn = p.flags & 2 != 0
     if !syn && pos == e.streams.len() {
@@ -149,7 +156,7 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
     }
     s.seen = now
     match stream_step(mut s, p, wire) {
-        .Pass => { if Divert.send(mut wire, 0) == 0 { return false } }
+        .Pass => { if !wg_forward(mut e.wg, route, tunnel, mac, mut wire, now) { return false } }
         .Hold => ()
         .Reject => {
             if !dns { record(root, mut e.counters, mac, p, "sni", "", Decision { blocked: true, rule: "invalid-hello" })? }
@@ -165,9 +172,9 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
             record(root, mut e.counters, mac, p, "sni", hello.name, d)?
             if d.blocked { return reject(wire, p) }
             for part in mut s.held {
-                if Divert.send(mut part, 0) == 0 { return false }
+                if !wg_forward(mut e.wg, route, tunnel, mac, mut part, now) { return false }
             }
-            if Divert.send(mut wire, 0) == 0 { return false }
+            if !wg_forward(mut e.wg, route, tunnel, mac, mut wire, now) { return false }
             s.data = []
             s.held = []
             s.allowed = true
