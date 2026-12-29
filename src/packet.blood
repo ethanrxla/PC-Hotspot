@@ -168,6 +168,31 @@ priv fn dhcp_dns(wire: [u8], p: Packet) -> Vec<u8> {
     out
 }
 
+// The device and address in a DHCP acknowledgement, the moment a join completes.
+priv fn dhcp_lease(wire: [u8], p: Packet, now: u64) -> Option<Lease> {
+    let body = wire[p.offset..]
+    if body.len() < 241 || body[0] != 2 || body[1] != 1 || body[2] != 6 ||
+        std.bytes.load_u32_be(body, 236) != 0x63825363 || std.bytes.load_u32_be(body, 16) == 0 { return .None }
+    let i: u64 = 240
+    while i < body.len() && body[i] != 255 {
+        if body[i] == 0 { i += 1 } else {
+            if i + 2 >= body.len() { return .None }
+            if body[i] == 53 {
+                if body[i + 1] != 1 || body[i + 2] != 5 { return .None }
+                let mac = std.bytes.Bytes.new()
+                for k in 28..34 {
+                    if k > 28 { mac.push_byte(':') }
+                    mac.push_byte(std.enc.hex_digit_lower((body[k] >> 4).to_u64()))
+                    mac.push_byte(std.enc.hex_digit_lower((body[k] & 15).to_u64()))
+                }
+                return .Some(Lease { mac: mac.to_str() ?? "", ip: "${body[16]}.${body[17]}.${body[18]}.${body[19]}", at: now })
+            }
+            i += body[i + 1].to_u64() + 2
+        }
+    }
+    .None
+}
+
 // Only TCP sequence space wraps. All lengths, slice indices and dates stay checked.
 @overflow(wrap)
 priv fn advance(seq: u32, n: u64) -> u32 { seq + n.to_u32() }

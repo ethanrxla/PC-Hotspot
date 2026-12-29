@@ -7,12 +7,36 @@ priv struct Engine {
     streams: Vec<Stream> = []
     counters: Counters = Counters {}
     clients: Vec<Client> = []
+    leases: Vec<Lease> = []
     profiles: Vec<Profile> = []
     traffic: Traffic = Traffic {}
     // Routing, refreshed every second from routing.json, the supervised Tor child and wg/.
     new_devices: str = "portal"
     options: RouteOptions = RouteOptions {}
     ssid: str = ""
+}
+
+// An address Windows just handed out. Its device list takes a second or two to
+// catch up, and until then a returning device would look new and get the sign-in page.
+priv struct Lease { mac: str, ip: str, at: u64 }
+
+priv fn learn_lease(mut e: Engine, lease: Lease) {
+    e.leases.retain(|l| l.mac != lease.mac && l.ip != lease.ip)
+    e.leases.push(lease.clone())
+    e.clients.retain(|c| c.mac != lease.mac && c.ip != lease.ip)
+    e.clients.push(Client { mac: lease.mac.clone(), ip: lease.ip.clone(), hostname: "", vendor: "" })
+}
+
+// Windows' own list wins as soon as it names the device or the address.
+priv fn with_leases(listed: Vec<Client>, mut leases: Vec<Lease>, now: u64) -> Vec<Client> {
+    leases.retain(|l| now < l.at + 15)
+    let out = listed.clone()
+    for l in leases {
+        let known = false
+        for c in listed { if c.ip == l.ip || c.mac == l.mac { known = true } }
+        if !known { out.push(Client { mac: l.mac.clone(), ip: l.ip.clone(), hostname: "", vendor: "" }) }
+    }
+    out
 }
 
 priv fn identity(clients: Vec<Client>, ip: str) -> str {
@@ -118,6 +142,7 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
     needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(p) = packet(wire) else { return true }
     if p.proto == 17 && p.key.sport == 67 && p.key.src == GATEWAY_IP {
+        if dhcp_lease(wire, p, seconds()) is .Some(lease) { learn_lease(mut e, lease) }
         let fixed = dhcp_dns(wire, p)
         if fixed.is_empty() { return Divert.send(mut wire, 0) != 0 }
         std.sys.Stdio.eprintln("dhcp added the missing DNS server")

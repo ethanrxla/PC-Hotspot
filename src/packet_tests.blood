@@ -103,3 +103,45 @@ test "a DHCP reply without a DNS server gains this PC, others stay as they are" 
     let request = reply(header, ask, 0, 0, 0, bare)
     assert dhcp_dns(request, packet(request) ?? return).is_empty()
 }
+
+test "a returning device is known from its DHCP lease before Windows lists it" {
+    let header = Vec.filled<u8>(20, 0)
+    header[0] = 69
+    let ask = Packet { proto: 17, key: FlowKey { src: "0.0.0.0", dst: "192.168.137.1", sport: 68, port: 67 }, offset: 28 }
+    let body = Vec.filled<u8>(236, 0)
+    body[0] = 2
+    body[1] = 1
+    body[2] = 6
+    let ip: Vec<u8> = [192, 168, 137, 74]
+    let hw: Vec<u8> = [2, 0, 0, 0, 0, 0xab]
+    for i in 0..4 { body[16 + i] = ip[i] }
+    for i in 0..6 { body[28 + i] = hw[i] }
+    body.push_u32_be(0x63825363)
+    let options: Vec<u8> = [53, 1, 5, 255]
+    body.push_bytes(options)
+    let wire = reply(header, ask, 0, 0, 0, body)
+    let lease = dhcp_lease(wire, packet(wire) ?? return, 100) ?? Lease { mac: "", ip: "", at: 0 }
+    assert lease.mac == "02:00:00:00:00:ab" && lease.ip == "192.168.137.74"
+
+    let e = Engine { profiles: [Profile { mac: lease.mac.clone(), policy: DevicePolicy {}, route: "normal" }] }
+    let probe = rt_packet("17.253.13.138", 80, 6)
+    probe.key.src = lease.ip.clone()
+    assert wg_device_route(e, identity(e.clients, probe.key.src), probe) == "portal"
+    learn_lease(mut e, lease)
+    assert wg_device_route(e, identity(e.clients, probe.key.src), probe) == "normal"
+    // Still known on the next refresh, never doubled, and forgotten if Windows never lists it.
+    e.clients = with_leases([], mut e.leases, 105)
+    assert identity(e.clients, lease.ip) == lease.mac
+    let listed: Vec<Client> = [Client { mac: lease.mac.clone(), ip: lease.ip.clone(), hostname: "iPhone", vendor: "" }]
+    assert with_leases(listed, mut e.leases, 106).len() == 1
+    assert with_leases([], mut e.leases, 115).is_empty()
+
+    // An offer is not a lease, and truncated options are refused.
+    body[242] = 2
+    let offer = reply(header, ask, 0, 0, 0, body)
+    assert dhcp_lease(offer, packet(offer) ?? return, 100) is .None
+    for n in 0..243 {
+        let cut = reply(header, ask, 0, 0, 0, body[..n])
+        assert dhcp_lease(cut, packet(cut) ?? return, 100) is .None
+    }
+}
