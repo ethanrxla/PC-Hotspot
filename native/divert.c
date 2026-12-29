@@ -141,12 +141,15 @@ static BOOL flush(void) {
     return ok;
 }
 
-BOOL pc_send(BYTE *packet, size_t len, BOOL reply) {
+// reply: 0 resend as captured, 1 answer the sender, 2 resend after an edit.
+BOOL pc_send(BYTE *packet, size_t len, int reply) {
     if (!len || len > 65575 || last.layer > 1) return FALSE;
     Address a = last;
     if (reply) {
-        a.layer = 0;
-        a.flags = 2 | (a.flags & 16);
+        if (reply == 1) {
+            a.layer = 0;
+            a.flags = 2 | (a.flags & 16);
+        }
         if (!checksums(packet, (UINT)len, &a, 0)) return FALSE;
     }
     if (count && (dest[0].layer != a.layer || count == 32 || used + len > sizeof(bytes)))

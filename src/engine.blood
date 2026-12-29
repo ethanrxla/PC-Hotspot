@@ -101,6 +101,12 @@ priv fn reject(wire: [u8], p: Packet) -> bool needs { Divert } {
 priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: u32, index: u32) -> bool
     needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let .Some(p) = packet(wire) else { return true }
+    if p.proto == 17 && p.key.sport == 67 && p.key.src == GATEWAY_IP {
+        let fixed = dhcp_dns(wire, p)
+        if fixed.is_empty() { return Divert.send(mut wire, 0) != 0 }
+        std.sys.Stdio.eprintln("dhcp added the missing DNS server")
+        return Divert.send(mut fixed, 2) != 0
+    }
     if layer == 1 { e.counters.forwarded += 1 }
     let mac = identity(e.clients, p.key.src)
     count_upload(mut e.traffic, mac, wire.len())

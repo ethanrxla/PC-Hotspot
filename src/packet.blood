@@ -125,6 +125,36 @@ priv fn classify(p: Packet, device: DevicePolicy, rules: Rules, doh: Rules) -> A
     .Pass
 }
 
+// Windows' sharing service sometimes leaves the DNS server out of its DHCP
+// replies after the hotspot restarts. Devices then join without DNS and never
+// open the sign-in page. Returns the reply with this PC as DNS server, or
+// nothing when the reply already names one or is not a DHCP reply.
+priv fn dhcp_dns(wire: [u8], p: Packet) -> Vec<u8> {
+    let body = wire[p.offset..]
+    if body.len() < 241 || body[0] != 2 || std.bytes.load_u32_be(body, 236) != 0x63825363 { return [] }
+    let i: u64 = 240
+    while i < body.len() && body[i] != 255 {
+        if body[i] == 6 { return [] }
+        if body[i] == 0 { i += 1 } else {
+            if i + 1 >= body.len() { return [] }
+            i += body[i + 1].to_u64() + 2
+        }
+    }
+    if i >= body.len() { return [] }
+    let out = Vec.with_capacity<u8>(wire.len() + 6)
+    out.push_bytes(wire[..p.offset + i])
+    let option: Vec<u8> = [6, 4, 192, 168, 137, 1, 255]
+    out.push_bytes(option)
+    while out.len() < wire.len() { out.push(0) }
+    let n = out.len()
+    out[2] = (n / 256).to_u8()
+    out[3] = (n % 256).to_u8()
+    let udp = n - p.offset + 8
+    out[p.offset - 4] = (udp / 256).to_u8()
+    out[p.offset - 3] = (udp % 256).to_u8()
+    out
+}
+
 // Only TCP sequence space wraps. All lengths, slice indices and dates stay checked.
 @overflow(wrap)
 priv fn advance(seq: u32, n: u64) -> u32 { seq + n.to_u32() }

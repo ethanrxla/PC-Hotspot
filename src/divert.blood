@@ -18,7 +18,8 @@ priv fn open_driver(indices: Vec<u32>, dry: i32) -> u32 needs { Divert } {
         if i > 0 { filter.push(" or (ipv6 and ifIdx == $i)") }
     }
     provide { std.mem.Arena } {
-        let network = std.ffi.CStr.from_str("inbound and ($filter)") ?? return 13
+        // Outbound: only the sharing service's DHCP replies, see dhcp_dns.
+        let network = std.ffi.CStr.from_str("(inbound and ($filter)) or (outbound and ip.SrcAddr == $GATEWAY_IP and udp.SrcPort == 67)") ?? return 13
         let forward = std.ffi.CStr.from_str(filter) ?? return 13
         Divert.open(dry, network, forward)
     }

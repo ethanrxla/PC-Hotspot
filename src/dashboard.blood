@@ -23,14 +23,20 @@ priv fn preferences(root: str) -> Preferences needs { std.sys.Fs } {
     if p.days >= 1 && p.days <= 30 { p } else { Preferences {} }
 }
 
+// Connected devices with the route each one is really using.
+priv fn routed_clients(root: str, profiles: Vec<Profile>, new_devices: str, options: RouteOptions) -> Vec<Client> needs { std.sys.Fs } {
+    let clients = read_json<Vec<Client>>("$root/devices.json", [])
+    for c in mut clients { c.route = effective_route(saved_route(profiles, c.mac), new_devices, options) }
+    clients
+}
+
 priv fn dashboard(root: str) -> Dashboard needs { std.sys.Fs, std.sys.Clock } {
     let counters = read_json("$root/counters.json", Counters {})
     let now = seconds()
-    let clients = read_json<Vec<Client>>("$root/devices.json", [])
     let profiles = profiles_at(root) ?? []
     let settings = routing_settings(root)
     let options = route_options(root)
-    for c in mut clients { c.route = effective_route(saved_route(profiles, c.mac), settings.new_devices, options) }
+    let clients = routed_clients(root, profiles, settings.new_devices, options)
     Dashboard {
         status: read_json("$root/status.json", Status {}),
         blocked: if counters.day == now / 86400 { counters.blocked } else { 0 }, now,

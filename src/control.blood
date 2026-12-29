@@ -262,10 +262,11 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
                 status: read_json("$root/status.json", Status {}),
                 counters: read_json("$root/counters.json", Counters {})
             }).with_header("Set-Cookie", "$COOKIE=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")
-            2 => http.Response.json(200, Devices {
-                clients: read_json<Vec<Client>>("$root/devices.json", []),
-                profiles: profiles_at(root) ?? []
-            })
+            2 => {
+                let profiles = profiles_at(root) ?? []
+                let clients = routed_clients(root, profiles, routing_settings(root).new_devices, route_options(root))
+                http.Response.json(200, Devices { clients, profiles })
+            }
             3 => http.Response.json(200, tail(root))
             4 => {
                 let lists = std.sys.Fs.read_text("$root/lists.json") ?? "[]"

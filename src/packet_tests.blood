@@ -72,3 +72,34 @@ test "IP lengths and transport offsets are bounded" (seed: u64, mut t: std.Tape)
     header[0] = 69
     assert packet(reply(header, udp, 0, 0, 0, d)) is .Some(p) && p.offset == 28
 }
+test "a DHCP reply without a DNS server gains this PC, others stay as they are" {
+    let header = Vec.filled<u8>(20, 0)
+    header[0] = 69
+    let ask = Packet { proto: 17, key: FlowKey { src: "0.0.0.0", dst: "192.168.137.1", sport: 68, port: 67 }, offset: 28 }
+    let head = Vec.filled<u8>(236, 0)
+    head[0] = 2
+    head.push_u32_be(0x63825363)
+    let bare = head.clone()
+    let options: Vec<u8> = [53, 1, 2, 0, 3, 4, 192, 168, 137, 1, 255]
+    bare.push_bytes(options)
+    let wire = reply(header, ask, 0, 0, 0, bare)
+    let p = packet(wire) ?? test_packet(0)
+    assert p.key.sport == 67
+    let fixed = dhcp_dns(wire, p)
+    assert fixed.len() == wire.len() + 6
+    // Lengths still agree, or packet() refuses it.
+    let q = packet(fixed) ?? test_packet(0)
+    assert q.key == p.key && q.offset == p.offset
+    let tail: Vec<u8> = [3, 4, 192, 168, 137, 1, 6, 4, 192, 168, 137, 1, 255]
+    assert fixed[fixed.len() - 13..] == tail[..]
+    // Already has DNS now, so a second pass leaves it alone.
+    assert dhcp_dns(fixed, q).is_empty()
+    // Truncated options, no end marker, or not a DHCP reply.
+    for n in 0..bare.len() {
+        let cut = reply(header, ask, 0, 0, 0, bare[..n])
+        assert dhcp_dns(cut, packet(cut) ?? return).is_empty()
+    }
+    bare[0] = 1
+    let request = reply(header, ask, 0, 0, 0, bare)
+    assert dhcp_dns(request, packet(request) ?? return).is_empty()
+}
