@@ -15,6 +15,7 @@ priv struct Dashboard {
     feeds: Vec<FeedStatus>
     prefs: Preferences
     traffic: Traffic
+    routing: RoutingInfo = RoutingInfo {}
 }
 
 priv fn preferences(root: str) -> Preferences needs { std.sys.Fs } {
@@ -25,11 +26,17 @@ priv fn preferences(root: str) -> Preferences needs { std.sys.Fs } {
 priv fn dashboard(root: str) -> Dashboard needs { std.sys.Fs, std.sys.Clock } {
     let counters = read_json("$root/counters.json", Counters {})
     let now = seconds()
+    let clients = read_json<Vec<Client>>("$root/devices.json", [])
+    let profiles = profiles_at(root) ?? []
+    let settings = routing_settings(root)
+    let options = route_options(root)
+    for c in mut clients { c.route = effective_route(saved_route(profiles, c.mac), settings.new_devices, options) }
     Dashboard {
         status: read_json("$root/status.json", Status {}),
         blocked: if counters.day == now / 86400 { counters.blocked } else { 0 }, now,
-        clients: read_json<Vec<Client>>("$root/devices.json", []),
-        profiles: profiles_at(root) ?? [],
+        clients,
+        profiles,
+        routing: RoutingInfo { new_devices: settings.new_devices.clone(), options },
         events: tail(root),
         feeds: read_json<Vec<FeedStatus>>("$root/lists.json", []),
         prefs: preferences(root),

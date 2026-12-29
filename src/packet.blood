@@ -70,7 +70,7 @@ priv fn packet(data: [u8]) -> Option<Packet> {
     .Some(Packet { key, proto, offset: at + len, seq, ack, flags })
 }
 
-priv enum Action { Pass, Stop(str), Dns, Tls }
+priv enum Action { Pass, Stop(str), Dns, Tls, Portal }
 
 // Tailscale always works, even with VPN blocking on: its CGNAT and ULA
 // tailnet ranges, its own 192.200.0.0/24 services and direct WireGuard
@@ -78,7 +78,7 @@ priv enum Action { Pass, Stop(str), Dns, Tls }
 // longer blocked wholesale.
 priv fn tailscale(p: Packet) -> bool {
     let dst = p.key.dst
-    if p.proto == 17 && (p.key.port == 41641 || p.key.sport == 41641) { return true }
+    if p.proto == 17 && (p.key.port == 3478 || p.key.port == 41641 || p.key.sport == 41641) { return true }
     if dst.starts_with("192.200.0.") || dst.starts_with("fd7a:115c:a1e0:") { return true }
     if !dst.starts_with("100.") { return false }
     let rest = dst[4..]
@@ -87,21 +87,37 @@ priv fn tailscale(p: Packet) -> bool {
     second >= 64 && second < 128
 }
 
+// Route gate before the filter: the admin port never, Tailscale and DERP
+// always, the sign-in page on the gateway for everyone, and a device that has
+// not picked a route only reaches DNS, DHCP, neighbour discovery and the page.
+priv fn route_classify(p: Packet, device: DevicePolicy, route: str, lists: Lists) -> Action {
+    if p.key.port == 9090 { return .Stop("control") }
+    if tailscale(p) || !ip_rule(lists.derp, p.key.dst).is_empty() { return .Pass }
+    if p.proto == 6 && p.key.port == 80 && p.key.dst == GATEWAY_IP { return .Portal }
+    if route == "portal" {
+        if p.key.port == 53 && device.mode != "off" { return .Dns }
+        if p.proto == 6 && p.key.port == 80 { return .Portal }
+        if (p.proto == 17 && (p.key.port == 67 || p.key.port == 53)) || p.proto == 58 { return .Pass }
+        return .Stop("portal")
+    }
+    classify(p, device, lists.rules, lists.doh)
+}
+
 priv fn classify(p: Packet, device: DevicePolicy, rules: Rules, doh: Rules) -> Action {
     let port = p.key.port
     if port == 9090 { return .Stop("control") }
     if tailscale(p) { return .Pass }
     if device.mode == "off" { return .Pass }
-    if p.proto == 50 || p.proto == 47 { return .Stop("vpn-protocol") }
+    if device.block_vpn && (p.proto == 50 || p.proto == 47) { return .Stop("vpn-protocol") }
     if port == 53 { return .Dns }
     if port == 853 { return .Stop("encrypted-dns") }
-    if port == 1194 || port == 51820 || port == 500 || port == 4500 || port == 1701 || port == 1723 {
+    if device.block_vpn && (port == 1194 || port == 51820 || port == 500 || port == 4500 || port == 1701 || port == 1723) {
         return .Stop("vpn-port")
     }
     if port == 443 && p.proto == 17 { return .Stop("quic") }
     if port == 443 && !ip_rule(doh, p.key.dst).is_empty() { return .Stop("doh") }
     let matched = ip_rule(rules, p.key.dst)
-    if !matched.is_empty() { return .Stop(matched) }
+    if device.block_vpn && !matched.is_empty() { return .Stop(matched) }
     if port == 443 { return .Tls }
     if device.mode == "strict" && !(p.proto == 17 && port == 67) && p.proto != 58 {
         return .Stop("strict")

@@ -76,7 +76,7 @@ test "traffic samples throughput and tracks connected devices" {
     assert t.samples.len() == SAMPLES
 }
 
-test "dashboard snapshot carries AP details and traffic, routing waits for Job C" {
+test "dashboard snapshot carries AP details and traffic" {
     let legacy = std.json.decode<Status>("{\"hotspot\":true,\"ssid\":\"Demo\",\"clients\":1}")?
     assert legacy.band.is_empty() && legacy.rx == 0
     let raw = std.json.encode(Dashboard {
@@ -85,5 +85,4 @@ test "dashboard snapshot carries AP details and traffic, routing waits for Job C
         traffic: Traffic { since: 1, samples: [Sample { ts: 1, rx: 7, tx: 3 }] }
     })
     assert raw.contains("\"band\":\"2.4 GHz\"") && raw.contains("\"samples\":[{\"ts\":1,\"rx\":7,\"tx\":3}]")
-    assert job_c_status(17) == 501 && job_c_status(30) == 501 && job_c_status(5) == 404
 }

@@ -1,0 +1,164 @@
+namespace hotspot
+
+priv fn rt_packet(dst: str, port: u16, proto: u8) -> Packet {
+    Packet { key: FlowKey { src: "192.168.137.9", dst: dst.clone(), sport: 40000, port }, proto, offset: 40 }
+}
+
+priv fn rt_lists() -> Lists {
+    let lists = Lists {}
+    assert add_list(mut lists.derp, "tailscale-derp", true, "199.38.181.104\n2607:f740:f::bc\n") == 2
+    assert add_list(mut lists.rules, "x4b-vpn", true, "199.38.181.0/24\n203.0.113.0/24\n") == 2
+    lists
+}
+
+test "a device without a route reaches only DNS, DHCP, Tailscale and the sign-in page" {
+    let lists = rt_lists()
+    let d = DevicePolicy {}
+    assert route_classify(rt_packet("203.0.113.5", 443, 6), d, "portal", lists) is .Stop(s) && s == "portal"
+    assert route_classify(rt_packet("198.51.100.1", 443, 6), d, "portal", lists) is .Stop(_)
+    assert route_classify(rt_packet("198.51.100.1", 443, 17), d, "portal", lists) is .Stop(_)
+    assert route_classify(rt_packet("198.51.100.1", 80, 6), d, "portal", lists) is .Portal
+    assert route_classify(rt_packet("192.168.137.1", 53, 17), d, "portal", lists) is .Dns
+    assert route_classify(rt_packet("255.255.255.255", 67, 17), d, "portal", lists) is .Pass
+    // Tailscale and DERP beat the portal lock, the VPN lists and the WireGuard-port drop.
+    assert route_classify(rt_packet("100.101.102.103", 443, 6), d, "portal", lists) is .Pass
+    assert route_classify(rt_packet("199.38.181.104", 443, 6), d, "portal", lists) is .Pass
+    assert route_classify(rt_packet("2607:f740:f::bc", 443, 6), d, "portal", lists) is .Pass
+    assert route_classify(rt_packet("198.51.100.1", 41641, 17), d, "portal", lists) is .Pass
+    assert route_classify(rt_packet("198.51.100.1", 3478, 17), d, "portal", lists) is .Pass
+    assert route_classify(rt_packet("199.38.181.104", 443, 6), d, "normal", lists) is .Pass
+    // Never the admin API, even for a device with filtering off.
+    assert route_classify(rt_packet("192.168.137.1", 9090, 6), DevicePolicy { mode: "off" }, "normal", lists) is .Stop(s) && s == "control"
+}
+
+test "after choosing Direct the device is filtered as before and the gateway page stays reachable" {
+    let lists = rt_lists()
+    let d = DevicePolicy {}
+    assert route_classify(rt_packet("198.51.100.1", 80, 6), d, "normal", lists) is .Pass
+    assert route_classify(rt_packet("198.51.100.1", 443, 6), d, "normal", lists) is .Tls
+    assert route_classify(rt_packet("203.0.113.5", 443, 6), d, "normal", lists) is .Stop(s) && s == "x4b-vpn"
+    assert route_classify(rt_packet("198.51.100.1", 51820, 17), d, "normal", lists) is .Stop(s) && s == "vpn-port"
+    assert route_classify(rt_packet("192.168.137.1", 80, 6), d, "normal", lists) is .Portal
+    // block_vpn defaults on; the admin can turn it off per device.
+    let open = DevicePolicy { block_vpn: false }
+    assert route_classify(rt_packet("198.51.100.1", 51820, 17), open, "normal", lists) is .Pass
+    assert route_classify(rt_packet("203.0.113.5", 80, 6), open, "normal", lists) is .Pass
+}
+
+test "saved choices beat the default and unknown routes fall back to the portal" {
+    let none = RouteOptions {}
+    let wg = RouteOptions { wg: [WgProfile { name: "home" }], wg_ready: true, tor: true }
+    assert effective_route("", "portal", none) == "portal"
+    assert effective_route("", "normal", none) == "normal"
+    assert effective_route("tor", "portal", none) == "tor"
+    assert effective_route("", "vpn", none) == "portal"
+    assert effective_route("", "vpn", wg) == "wg:home"
+    assert canonical_route("direct", none) == "normal"
+    assert canonical_route("vpn", none) == ""
+    assert canonical_route("wg:home", wg) == "wg:home"
+    assert canonical_route("vpn:home", wg) == "wg:home"
+    assert canonical_route("wg:other", wg) == ""
+    assert canonical_route("anything", wg) == ""
+    assert route_available("normal", none) && route_available("portal", none)
+    assert !route_available("tor", none) && route_available("tor", wg)
+    assert !route_available("wg:home", RouteOptions { wg: [WgProfile { name: "home" }] })
+    assert valid_default("portal") && valid_default("vpn") && !valid_default("wg:home")
+}
+
+test "route choices persist per canonical MAC" {
+    let profiles: Vec<Profile> = []
+    assert set_route(mut profiles, "02-00-00-00-00-AB", "normal")
+    assert set_route(mut profiles, "02:00:00:00:00:ab", "tor")
+    assert !set_route(mut profiles, "", "tor")
+    assert profiles.len() == 1 && saved_route(profiles, "02:00:00:00:00:ab") == "tor"
+    assert saved_route(profiles, "") == ""
+    provide { std.sys.MemFs } {
+        store_json("profiles.json", profiles)?
+        let back = profiles_at(".") ?? []
+        assert saved_route(back, "02:00:00:00:00:ab") == "tor"
+        assert profile_for(back, "02:00:00:00:00:ab").block_vpn
+    }
+}
+
+priv fn rt_request(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+priv fn rt_text(bytes: Vec<u8>) -> str { std.text.from_utf8(bytes) ?? "" }
+
+test "captive checks on any host redirect to the sign-in page" {
+    let view = PortalView { mac: "02:00:00:00:00:ab" }
+    for probe in [
+        "GET /hotspot-detect.html HTTP/1.0\r\nHost: captive.apple.com\r\n\r\n",
+        "GET /library/test/success.html HTTP/1.1\r\nHost: www.apple.com\r\n\r\n",
+        "GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n",
+        "GET /generate_204 HTTP/1.1\r\nHost: clients3.google.com\r\n\r\n",
+        "GET /connecttest.txt HTTP/1.1\r\nHost: www.msftconnecttest.com\r\n\r\n",
+        "GET /canonical.html HTTP/1.1\r\nHOST: detectportal.firefox.com\r\n\r\n",
+    ] {
+        let out = portal_http(rt_request(probe), view)
+        let text = rt_text(out.response)
+        assert text.starts_with("HTTP/1.1 302 Found\r\n") && text.contains("Location: http://192.168.137.1/portal\r\n")
+        assert out.choice.is_empty()
+    }
+}
+
+test "the sign-in page lists Direct, WireGuard and Tor and saves only available choices" {
+    let view = PortalView { mac: "02:00:00:00:00:ab", ssid: "<lab>" }
+    let page = rt_text(portal_http(rt_request("GET /portal HTTP/1.1\r\nHost: 192.168.137.1\r\n\r\n"), view).response)
+    assert page.starts_with("HTTP/1.1 200 OK") && page.contains("Direct") && page.contains("Tor") && page.contains("&lt;lab&gt;")
+    assert page.contains("Add a WireGuard profile") && page.contains("value=\"tor\" disabled")
+    let choose = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 11\r\n\r\nmode=normal"
+    assert http_complete(rt_request(choose)) && !http_complete(rt_request(choose[..choose.len() - 1]))
+    let out = portal_http(rt_request(choose), view)
+    assert out.choice == "normal" && rt_text(out.response).contains("Connected")
+    // Unavailable or unknown routes are refused, and nothing is saved without a MAC.
+    let tor = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 8\r\n\r\nmode=tor"
+    assert portal_http(rt_request(tor), view).choice.is_empty()
+    view.options.tor = true
+    assert portal_http(rt_request(tor), view).choice == "tor"
+    assert portal_http(rt_request(choose), PortalView { mac: "" }).choice.is_empty()
+    let wg = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1:80\r\nContent-Length: 14\r\n\r\nmode=wg%3Ahome"
+    view.options.wg = [WgProfile { name: "home" }]
+    assert portal_http(rt_request(wg), view).choice.is_empty()
+    view.options.wg_ready = true
+    assert portal_http(rt_request(wg), view).choice == "wg:home"
+    assert portal_http(rt_request("garbage"), view).choice.is_empty()
+}
+
+test "WireGuard profiles expose only a name and the endpoint host" {
+    let conf = "[Interface]\nPrivateKey = secret\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = pub\nEndpoint = vpn.example.net:51820\n"
+    assert wg_endpoint(conf) == "vpn.example.net"
+    assert wg_endpoint("Endpoint=[2001:db8::1]:51820") == "2001:db8::1"
+    assert wg_endpoint("[Peer]") == ""
+    assert wg_name_ok("home-1") && !wg_name_ok("../x") && !wg_name_ok("")
+}
+
+test "DERP relays come from the derp map JSON" {
+    let json = "{\"Regions\":{\"1\":{\"Nodes\":[{\"HostName\":\"derp1f.tailscale.com\",\"IPv4\":\"199.38.181.104\",\"IPv6\":\"2607:f740:f::bc\"},{\"IPv4\":\"bad\"}]}}}"
+    assert derp_ips(json) == "199.38.181.104\n2607:f740:f::bc\n"
+    let r = Rules {}
+    assert add_list(mut r, "tailscale-derp", true, derp_ips(json)) == 2
+}
+
+test "Tailscale names resolve even when the VPN bypass list names them" {
+    let r = Rules {}
+    assert add_list(mut r, "hagezi-bypass", false, "||tailscale.com^\n||tailscale.io^\n||vpn.example^\n") == 3
+    let d = DevicePolicy {}
+    assert !decide(r, d, "controlplane.tailscale.com").blocked
+    assert !decide(r, d, "derp1f.tailscale.com.").blocked
+    assert !decide(r, d, "log.tailscale.io").blocked
+    assert decide(r, d, "vpn.example").blocked
+    assert decide(r, d, "nottailscale.com").rule == "default"
+}
+
+test "a sign-in page flow is answered by the engine" {
+    let p = Packet { key: FlowKey { src: "192.168.137.9", dst: "198.51.100.1", sport: 40000, port: 80 }, proto: 6, offset: 40, seq: 100, flags: 2 }
+    let syn: Vec<u8> = [69,0,0,40,0,0,0,0,64,6,0,0,192,168,137,9,198,51,100,1, 156,64,0,80,0,0,0,100,0,0,0,0,80,2,0,0,0,0,0,0]
+    let s = Stream { key: p.key.clone(), mac: "", index: 1, layer: 0, seen: 0, next: 101, portal: true, server: 5000 }
+    assert stream_step(mut s, p, syn) is .Answer(_)
+    let req = std.bytes.of_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    let wire: Vec<u8> = []
+    wire.push_bytes(syn)
+    wire.push_bytes(req)
+    let data = Packet { flags: 24, seq: 101, ack: 5001, offset: 40, ..p }
+    assert stream_step(mut s, data, wire) is .Query(q) && q.len() == req.len()
+}

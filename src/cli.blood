@@ -26,7 +26,7 @@ priv fn admin_request(args: Vec<str>, token: str) -> Option<http.ClientRequest> 
         "status" | "devices" if args.len() == 1 => http.ClientRequest.get("$url$cmd")
         "log" if args.len() == 2 && args[1] == "tail" => http.ClientRequest.get("${url}log")
         "lists" if args.len() == 2 && args[1] == "update" => http.ClientRequest.post("${url}lists/update")
-        "mode" | "allow" | "deny" if args.len() == 3 =>
+        "route" | "block_vpn" | "mode" | "allow" | "deny" if args.len() == 3 =>
             http.ClientRequest.post("$url$cmd").with_json(Change { mac: args[1].clone(), value: args[2].clone() })
         _ => return .None
     }
@@ -37,7 +37,7 @@ priv fn admin(args: Vec<str>, root: str) -> u8
     needs { std.sys.Fs, std.sys.Stdio, http.Client } {
     let token = std.sys.Fs.read_text("$root/admin.token") ?? ""
     let .Some(request) = admin_request(args, token) else {
-        std.sys.Stdio.eprintln("pc-hotspot run | status | devices | mode <mac> filtered|strict|off | allow/deny <mac> <domain> | lists update | log tail")
+        std.sys.Stdio.eprintln("pc-hotspot run | status | devices | mode <mac> filtered|strict|off | allow/deny <mac> <domain> | route <mac> direct|portal|tor|wg:<name> | block_vpn <mac> on|off | lists update | log tail")
         return 2
     }
     if !token.is_empty() {

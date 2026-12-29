@@ -1,7 +1,7 @@
 namespace hotspot
 
 @derive(std.Json)
-priv struct Client { mac: str, ip: str, hostname: str, vendor: str, ipv6: Vec<str> = [] }
+priv struct Client { mac: str, ip: str, hostname: str, vendor: str, route: str = "portal", ipv6: Vec<str> = [] }
 
 @derive(std.Json)
 priv struct Status {
@@ -20,7 +20,7 @@ priv struct Status {
 }
 
 @derive(std.Json)
-priv struct Profile { mac: str, policy: DevicePolicy, alias: str = "" }
+priv struct Profile { mac: str, policy: DevicePolicy, alias: str = "", route: str = "" }
 
 @derive(std.Json)
 priv struct Change { mac: str, value: str }
@@ -70,7 +70,10 @@ priv fn apply_change(mut profiles: Vec<Profile>, command: str, input: Change) ->
     let mac = mac_text(input.mac)
     if mac.is_empty() { return false }
     if command == "alias" && !valid_alias(input.value) { return false }
-    let value = if command == "alias" { input.value.trim() } else if command == "mode" {
+    let value = if command == "block_vpn" {
+        if input.value != "on" && input.value != "off" { return false }
+        input.value.clone()
+    } else if command == "alias" { input.value.trim() } else if command == "mode" {
         if input.value != "filtered" && input.value != "strict" && input.value != "off" { return false }
         input.value.clone()
     } else {
@@ -90,6 +93,7 @@ priv fn apply_change(mut profiles: Vec<Profile>, command: str, input: Change) ->
     }
     let policy = profiles[i].policy.clone()
     match command {
+        "block_vpn" => policy.block_vpn = value == "on"
         "mode" => policy.mode = value
         "allow" => {
             if !policy.allow.contains(value) { policy.allow.push(move value) }
@@ -165,14 +169,6 @@ priv fn tail(root: str) -> Vec<Event> needs { std.sys.Fs, std.sys.Clock } {
     out
 }
 
-// Tor, WireGuard and captive-portal routing are Job C (blood/routing). Their routes exist so the
-// dashboard controls are wired, and answer 501 until that engine work lands.
-priv const JOB_C: str = "Routing arrives with Job C"
-
-priv fn job_c_status(route: u32) -> u16 {
-    match route { 17 | 18 | 19 | 30 | 31 => 501, _ => 404 }
-}
-
 @derive(std.Json)
 priv struct Overview { status: Status, counters: Counters }
 @derive(std.Json)
@@ -214,6 +210,7 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
         b.add(.Post, "/api/alias", 14)?
         b.add(.Post, "/api/ap/restart", 15)?
         b.add(.Get, "/api/traffic", 16)?
+        b.add(.Post, "/api/block_vpn", 32)?
         b.add(.Post, "/api/route", 17)?
         b.add(.Get, "/api/routing/default", 18)?
         b.add(.Post, "/api/routing/default", 19)?
@@ -259,7 +256,8 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
                 http.Response.json(202, "queued")
             }
             16 => http.Response.json(200, read_json("$root/traffic.json", Traffic {})).with_header("Cache-Control", "no-store")
-            17 | 18 | 19 | 30 | 31 => http.Response.json(job_c_status(req.route_id), JOB_C)
+            17 | 18 | 19 | 30 => routing_request(mut req, root, win)
+            31 => http.Response.json(403, "Choose on the hotspot gateway")
             1 => http.Response.json(200, Overview {
                 status: read_json("$root/status.json", Status {}),
                 counters: read_json("$root/counters.json", Counters {})
@@ -278,7 +276,7 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
                 http.Response.json(202, "queued")
             }
             _ => {
-                let command = match req.route_id { 6 => "mode", 7 => "allow", 14 => "alias", _ => "deny" }
+                let command = match req.route_id { 6 => "mode", 7 => "allow", 14 => "alias", 32 => "block_vpn", _ => "deny" }
                 let input = req.json<Change>() ?? return http.Response.json(400, "expected mac and value")
                 let .Some(profiles) = profiles_at(root) else { return http.Response.json(500, "cannot read profiles") }
                 if !apply_change(mut profiles, command, input) { return http.Response.json(400, "invalid policy") }

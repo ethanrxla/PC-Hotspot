@@ -1,0 +1,383 @@
+namespace hotspot
+
+// Per-device routing (Job C). A device's route is its saved choice from the
+// sign-in page or the admin UI, else the network default for new devices:
+//   portal  until the device picks, it reaches only the sign-in page + Tailscale
+//   normal  Direct: NAT out through the uplink, filtered
+//   tor     every TCP flow leaves through the engine's Tor client, filtered first
+//   wg:NAME a WireGuard profile from %ProgramData%\PC-Hotspot\wg\NAME.conf
+priv const GATEWAY_IP: str = "192.168.137.1"
+priv const PORTAL_URL: str = "http://192.168.137.1/portal"
+
+@derive(std.Json)
+priv struct RoutingSettings { new_devices: str = "portal" }
+
+@derive(std.Json)
+priv struct WgProfile { name: str, endpoint: str = "" }
+
+// What the sign-in page and the admin UI may offer right now.
+@derive(std.Json)
+priv struct RouteOptions {
+    tor: bool = false
+    tor_note: str = "Tor is not installed. Run scripts/fetch-deps.ps1 -Tor."
+    wg: Vec<WgProfile> = []
+    wg_ready: bool = false
+    wg_note: str = "Add a WireGuard profile"
+}
+
+@derive(std.Json)
+priv struct RoutingInfo { new_devices: str = "portal", options: RouteOptions = RouteOptions {} }
+
+priv fn routing_settings(root: str) -> RoutingSettings needs { std.sys.Fs } {
+    let s = read_json("$root/routing.json", RoutingSettings {})
+    if valid_default(s.new_devices) { s } else { RoutingSettings {} }
+}
+
+priv fn valid_default(value: str) -> bool {
+    value == "portal" || value == "normal" || value == "tor" || value == "vpn"
+}
+
+// "vpn" is the dashboard's name for the first WireGuard profile.
+priv fn canonical_route(value: str, options: RouteOptions) -> str {
+    if value == "portal" || value == "normal" || value == "tor" { return value.clone() }
+    if value == "direct" { return "normal" }
+    if value == "vpn" {
+        if options.wg.is_empty() { return "" }
+        return "wg:${options.wg[0].name}"
+    }
+    if value.starts_with("wg:") || value.starts_with("vpn:") {
+        let name = value[std.bytes.find_byte(value, 0, value.len(), ':') + 1..].clone()
+        for p in options.wg {
+            if p.name == name { return "wg:$name" }
+        }
+    }
+    ""
+}
+
+// Only routes the engine can carry right now. Portal and Direct always work.
+priv fn route_available(route: str, options: RouteOptions) -> bool {
+    if route == "portal" || route == "normal" { return true }
+    if route == "tor" { return options.tor }
+    route.starts_with("wg:") && options.wg_ready
+}
+
+// Saved choice beats the default. An unidentified device (no MAC yet) gets the default.
+priv fn effective_route(saved: str, fallback: str, options: RouteOptions) -> str {
+    let route = if saved.is_empty() { fallback.clone() } else { saved.clone() }
+    if route == "vpn" { route = canonical_route(route, options) }
+    if route.is_empty() { return "portal" }
+    route
+}
+
+priv fn saved_route(profiles: Vec<Profile>, mac: str) -> str {
+    if mac.is_empty() { return "" }
+    for p in profiles {
+        if p.mac == mac { return p.route.clone() }
+    }
+    ""
+}
+
+priv fn set_route(mut profiles: Vec<Profile>, mac_raw: str, route: str) -> bool {
+    let mac = mac_text(mac_raw)
+    if mac.is_empty() { return false }
+    for p in mut profiles {
+        if p.mac == mac {
+            p.route = route.clone()
+            return true
+        }
+    }
+    if profiles.len() >= 4096 { return false }
+    profiles.push(Profile { mac, policy: DevicePolicy {}, route: route.clone() })
+    true
+}
+
+priv fn wg_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+// Endpoint host only, never keys or addresses from the profile.
+priv fn wg_endpoint(conf: str) -> str {
+    for raw in conf.lines() {
+        let line = raw.trim()
+        if !line.starts_with("Endpoint") { continue }
+        let eq = std.bytes.find_byte(line, 0, line.len(), '=')
+        if eq >= line.len() { continue }
+        let value = line[eq + 1..].trim()
+        if value.starts_with("[") {
+            let close = std.bytes.find_byte(value, 0, value.len(), ']')
+            return if close < value.len() { value[1..close].clone() } else { "" }
+        }
+        return value[..std.bytes.find_byte(value, 0, value.len(), ':')].clone()
+    }
+    ""
+}
+
+priv fn route_options(root: str) -> RouteOptions needs { std.sys.Fs } {
+    let o = read_json("$root/tor.json", RouteOptions {})
+    let out = RouteOptions { tor: o.tor, tor_note: o.tor_note.clone() }
+    let dir = "$root/wg"
+    if (std.sys.Fs.exists(dir) ?? false) {
+        let entries = std.sys.Fs.list(dir) ?? []
+        for entry in entries {
+            let name = entry.name
+            if !name.ends_with(".conf") { continue }
+            let base = name[..name.len() - 5].clone()
+            if !wg_name_ok(base) || out.wg.len() >= 16 { continue }
+            let conf = std.sys.Fs.read_text("$dir/$name") ?? ""
+            out.wg.push(WgProfile { name: base, endpoint: wg_endpoint(conf) })
+        }
+    }
+    out.wg_note = if out.wg.is_empty() { "Add a WireGuard profile" } else { "WireGuard steering is not built yet" }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The sign-in page, served by the engine itself from the packet path on
+// 192.168.137.1:80. No socket, no firewall rule, and the device is identified
+// by the source address of its own packets, so it can only choose for itself.
+
+// True once the buffered bytes hold a complete request head and body.
+priv fn http_complete(data: [u8]) -> bool {
+    let end = head_end(data)
+    if end == data.len() { return false }
+    let head = std.text.from_utf8_slice(data[..end]) ?? return true
+    let length = header(head, "content-length")
+    if length.is_empty() { return true }
+    let n = std.num.parse_u64(length) ?? return true
+    n > 4096 || data.len() >= end + 4 + n
+}
+
+priv fn head_end(data: [u8]) -> u64 {
+    if data.len() < 4 { return data.len() }
+    for i in 0..data.len() - 3 {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 { return i }
+    }
+    data.len()
+}
+
+priv fn header(head: str, name: str) -> str {
+    for line in head.split("\r\n") {
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon >= line.len() { continue }
+        if std.text.ascii_lower_str(line[..colon].trim()) == name { return line[colon + 1..].trim() }
+    }
+    ""
+}
+
+priv struct PortalView {
+    mac: str
+    ssid: str = ""
+    route: str = ""
+    options: RouteOptions = RouteOptions {}
+}
+
+priv struct PortalReply { response: Vec<u8>, choice: str = "" }
+
+priv fn http_response(status: str, extra: str, body: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\n")
+    out.push_str(extra)
+    if !body.is_empty() { out.push_str("Content-Type: text/html; charset=utf-8\r\n") }
+    out.push_str("Content-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn redirect_to_portal() -> Vec<u8> {
+    http_response("302 Found", "Location: $PORTAL_URL\r\n", "")
+}
+
+// Captive checks, a device on the portal, and any other host all land on the page.
+priv fn portal_http(request: [u8], view: PortalView) -> PortalReply {
+    let end = head_end(request)
+    let .Ok(head) = try std.text.from_utf8_slice(request[..end]) else {
+        return PortalReply { response: http_response("400 Bad Request", "", "") }
+    }
+    let first = head[..std.bytes.find_byte(head, 0, head.len(), 13)].clone()
+    let parts = first.split(" ")
+    if parts.len() != 3 { return PortalReply { response: http_response("400 Bad Request", "", "") } }
+    let method = parts[0]
+    let target = parts[1]
+    let path = target[..std.bytes.find_byte(target, 0, target.len(), '?')].clone()
+    let host = std.text.ascii_lower_str(header(head, "host"))
+    if host != GATEWAY_IP && host != "$GATEWAY_IP:80" {
+        return PortalReply { response: redirect_to_portal() }
+    }
+    if method == "POST" && path == "/portal/choose" {
+        let body_at = end + 4
+        let body = if body_at <= request.len() { std.text.from_utf8_slice(request[body_at..]) ?? "" } else { "" }
+        let form = http.Form.parse(body)
+        let wanted = canonical_route(http.Form.get_cloned(form, "mode") ?? "", view.options)
+        if view.mac.is_empty() {
+            return PortalReply { response: http_response("200 OK", "", page_wait()) }
+        }
+        if wanted.is_empty() || wanted == "portal" || !route_available(wanted, view.options) {
+            return PortalReply { response: http_response("200 OK", "", page_portal(view, "That route is not available right now. Pick another.")) }
+        }
+        return PortalReply { response: http_response("200 OK", "", page_done(wanted)), choice: wanted }
+    }
+    if method != "GET" && method != "HEAD" {
+        return PortalReply { response: http_response("405 Method Not Allowed", "Allow: GET, POST\r\n", "") }
+    }
+    if path == "/portal" || path == "/" {
+        return PortalReply { response: http_response("200 OK", "", page_portal(view, "")) }
+    }
+    PortalReply { response: redirect_to_portal() }
+}
+
+priv fn esc(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        match s.byte(i) {
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '&' => out.push_str("&amp;")
+            '"' => out.push_str("&quot;")
+            '\'' => out.push_str("&#39;")
+            c => out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Ported from the Python app's templates/portal.html and portal_done.html (c2be861).
+priv const PORTAL_CSS: str = """
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: #0d1117; color: #e6edf3; font-family: -apple-system, 'Segoe UI', system-ui, sans-serif;
+  min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.5rem; }
+.card { background: #161b22; border: 1px solid #30363d; border-radius: 16px; padding: 2rem 1.5rem;
+  width: 100%; max-width: 420px; box-shadow: 0 8px 32px rgba(0,0,0,.4); }
+.logo { text-align: center; font-size: 2.5rem; margin-bottom: .5rem; }
+h1 { text-align: center; font-size: 1.3rem; font-weight: 700; margin-bottom: .3rem; }
+.sub { text-align: center; color: #8b949e; font-size: .85rem; margin-bottom: 2rem; }
+.note { text-align: center; color: #f0883e; font-size: .85rem; margin-bottom: 1rem; }
+.option { display: block; width: 100%; padding: 1rem 1.25rem; background: #0d1117; border: 1px solid #30363d;
+  border-radius: 12px; margin-bottom: .75rem; cursor: pointer; text-align: left; color: #e6edf3; font-size: .95rem; }
+.option input[type=radio] { position: absolute; opacity: 0; }
+.option:has(input:checked) { border-color: #58a6ff; background: rgba(88,166,255,.1); }
+.option.off { opacity: .45; cursor: default; }
+.option-icon { font-size: 1.5rem; margin-right: .75rem; }
+.option-title { font-weight: 600; }
+.option-desc { font-size: .8rem; color: #8b949e; margin-top: .2rem; padding-left: 2.5rem; }
+.submit { display: block; width: 100%; padding: .9rem; background: #238636; color: white; border: none;
+  border-radius: 10px; font-size: 1rem; font-weight: 600; cursor: pointer; margin-top: 1.25rem; }
+.footer { text-align: center; font-size: .75rem; color: #8b949e; margin-top: 1.25rem; }
+.center { text-align: center; } .center p { color: #8b949e; font-size: .9rem; margin-bottom: 1.5rem; }
+.icon { font-size: 3rem; margin-bottom: 1rem; }
+.badge { display: inline-block; padding: .4rem 1rem; border-radius: 20px; font-weight: 600; font-size: .9rem; margin-bottom: 1.5rem; }
+.badge-normal { background: rgba(46,160,67,.15); color: #3fb950; border: 1px solid rgba(46,160,67,.3); }
+.badge-vpn { background: rgba(14,165,233,.15); color: #38bdf8; border: 1px solid rgba(14,165,233,.3); }
+.badge-tor { background: rgba(147,51,234,.15); color: #c084fc; border: 1px solid rgba(147,51,234,.3); }
+.hint { font-size: .78rem; color: #8b949e; margin-top: 1rem; }
+"""
+
+priv fn page(title: str, extra_head: str, body: str) -> str {
+    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, maximum-scale=1.0\">\n<title>$title</title>\n<style>$PORTAL_CSS</style>\n$extra_head</head>\n<body>\n<div class=\"card\">\n$body</div>\n</body>\n</html>\n"
+}
+
+priv fn option_html(value: str, icon: str, title: str, desc: str, enabled: bool, checked: bool) -> str {
+    let attrs = if !enabled { " disabled" } else if checked { " checked" } else { "" }
+    let cls = if enabled { "option" } else { "option off" }
+    "<label class=\"$cls\"><input type=\"radio\" name=\"mode\" value=\"${esc(value)}\"$attrs>\n<span class=\"option-icon\">$icon</span><span class=\"option-title\">${esc(title)}</span>\n<div class=\"option-desc\">${esc(desc)}</div></label>\n"
+}
+
+priv fn page_portal(view: PortalView, note: str) -> str {
+    let name = if view.ssid.is_empty() { "PC-Hotspot" } else { view.ssid.clone() }
+    let current = if view.route.is_empty() || view.route == "portal" { "normal" } else { view.route.clone() }
+    let body = "<div class=\"logo\">\u{1F4E1}</div>\n<h1>${esc(name)}</h1>\n<p class=\"sub\">Choose how your connection is routed</p>\n"
+    if !note.is_empty() { body.push("<p class=\"note\">${esc(note)}</p>\n") }
+    body.push("<form method=\"POST\" action=\"/portal/choose\">\n")
+    body.push(option_html("normal", "\u{1F310}", "Direct \u{2014} No VPN", "Connect directly to the internet. Fastest speed.", true, current == "normal"))
+    if view.options.wg.is_empty() {
+        body.push(option_html("vpn", "\u{1F6E1}\u{FE0F}", "WireGuard VPN", view.options.wg_note, false, false))
+    }
+    let wg_desc = if view.options.wg_ready { "All your traffic encrypted and routed through this WireGuard profile." } else { view.options.wg_note.clone() }
+    for p in view.options.wg {
+        let route = "wg:${p.name}"
+        let desc = wg_desc
+        body.push(option_html(route, "\u{1F6E1}\u{FE0F}", "WireGuard \u{2014} ${p.name}", desc, view.options.wg_ready, current == route))
+    }
+    let tor_desc = if view.options.tor { "Maximum anonymity. Slower speeds. Exit nodes may vary." } else { view.options.tor_note.clone() }
+    body.push(option_html("tor", "\u{1F9C5}", "Tor \u{2014} Anonymous", tor_desc, view.options.tor, current == "tor"))
+    body.push("<button type=\"submit\" class=\"submit\">Connect \u{2192}</button>\n</form>\n")
+    body.push("<p class=\"footer\">Adult content stays filtered on every route. Change this anytime at $PORTAL_URL</p>\n")
+    page("Connect to ${esc(name)}", "", body)
+}
+
+priv fn page_done(route: str) -> str {
+    let body = "<div class=\"center\">\n"
+    if route.starts_with("wg:") {
+        let name = esc(route[3..].clone())
+        body.push("<div class=\"icon\">\u{1F6E1}\u{FE0F}</div>\n<h1>Connected via VPN</h1>\n<p>Your traffic is encrypted through WireGuard ($name).</p>\n<span class=\"badge badge-vpn\">WireGuard Active</span>\n")
+    } else if route == "tor" {
+        body.push("<div class=\"icon\">\u{1F9C5}</div>\n<h1>Connected via Tor</h1>\n<p>Your traffic is anonymized through the Tor network.</p>\n<span class=\"badge badge-tor\">Tor Active</span>\n")
+    } else {
+        body.push("<div class=\"icon\">\u{1F310}</div>\n<h1>Connected</h1>\n<p>You're on a direct connection to the internet.</p>\n<span class=\"badge badge-normal\">Direct \u{2014} No VPN</span>\n")
+    }
+    body.push("<p class=\"hint\">Redirecting you to the internet in a moment\u{2026}<br>You can change routing anytime at $PORTAL_URL</p>\n</div>\n")
+    page("Connected", "<meta http-equiv=\"refresh\" content=\"4;url=http://www.google.com\">\n", body)
+}
+
+priv fn page_wait() -> str {
+    page("Connecting", "<meta http-equiv=\"refresh\" content=\"3;url=$PORTAL_URL\">\n",
+        "<div class=\"center\">\n<div class=\"icon\">\u{23F3}</div>\n<h1>One moment</h1>\n<p>Still identifying your device. This page reloads by itself.</p>\n</div>\n")
+}
+
+// ---------------------------------------------------------------------------
+// Admin API (loopback only, token protected): /api/route, /api/routing/default, /api/route/tor-check.
+
+priv fn routing_request(mut req: http.Request, root: str, win: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Process } {
+    match req.route_id {
+        17 => {
+            let input = req.json<Change>() ?? return http.Response.json(400, "expected mac and value")
+            let options = route_options(root)
+            let route = canonical_route(input.value, options)
+            if route.is_empty() { return http.Response.json(400, "unknown route") }
+            if !route_available(route, options) {
+                let why = if route == "tor" { options.tor_note.clone() } else { options.wg_note.clone() }
+                return http.Response.json(409, why)
+            }
+            let .Some(profiles) = profiles_at(root) else { return http.Response.json(500, "cannot read profiles") }
+            if !set_route(mut profiles, input.mac, route) { return http.Response.json(400, "invalid device") }
+            store_json("$root/profiles.json", profiles) ?? return http.Response.json(500, "cannot save profiles")
+            http.Response.json(200, "saved")
+        }
+        18 => http.Response.json(200, routing_settings(root).new_devices)
+        19 => {
+            let value = req.json<str>() ?? return http.Response.json(400, "expected a route")
+            if !valid_default(value) { return http.Response.json(400, "unknown route") }
+            let options = route_options(root)
+            if value != "portal" && !route_available(canonical_route(value, options), options) {
+                return http.Response.json(409, if value == "tor" { options.tor_note.clone() } else { options.wg_note.clone() })
+            }
+            store_json("$root/routing.json", RoutingSettings { new_devices: value }) ?? return http.Response.json(500, "cannot save")
+            http.Response.json(200, "saved")
+        }
+        _ => tor_check(route_options(root), win)
+    }
+}
+
+@derive(std.Json)
+priv struct TorCheck { @std.Json(rename: "IsTor") is_tor: bool = false, @std.Json(rename: "IP") ip: str = "" }
+
+// Ask check.torproject.org through the engine's own Tor SOCKS port.
+priv fn tor_check(options: RouteOptions, win: str) -> http.Response needs { std.sys.Process } {
+    if !options.tor { return http.Response.json(503, options.tor_note.clone()) }
+    let curl = std.sys.command(std.path.join(win, "System32/curl.exe"))
+    curl.args = ["--disable", "--fail", "--silent", "--max-time", "40", "--proto", "=https",
+        "--socks5-hostname", "127.0.0.1:$TOR_SOCKS", "--url", "https://check.torproject.org/api/ip"]
+    curl.timeout_ns = 45_000_000_000
+    let .Ok(result) = try std.sys.run_bytes(curl, 4096) else { return http.Response.json(502, "Tor check failed to run") }
+    if result.status != .Code(0) { return http.Response.json(502, "check.torproject.org unreachable through Tor") }
+    let text = std.text.from_utf8(result.stdout) ?? ""
+    let check = std.json.decode<TorCheck>(text) ?? return http.Response.json(502, "Unexpected answer from check.torproject.org")
+    if check.is_tor { http.Response.json(200, "Tor OK: exit ${check.ip}") } else { http.Response.json(502, "Traffic is NOT using Tor") }
+}
+
+priv const TOR_SOCKS: u16 = 9050

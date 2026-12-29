@@ -3,6 +3,7 @@ namespace hotspot
 @derive(std.Json)
 pub struct DevicePolicy {
     mode: str = "filtered"
+    block_vpn: bool = true
     allow: Vec<str> = []
     deny: Vec<str> = []
 }
@@ -122,15 +123,28 @@ pub fn ip_rule(rules: Rules, ip: str) -> str {
 }
 
 priv fn category(rules: Rules, name: str) -> str {
+    category_for(rules, name, true)
+}
+
+priv fn category_for(rules: Rules, name: str, vpn: bool) -> str {
     // Walk only label boundaries. Most-specific suffix wins, then source order.
     let i: u64 = 0
     while i < name.len() {
         for list in rules.domains {
+            if !vpn && list.label == "hagezi-bypass" { continue }
             if (try list.names.binary_search(name[i..])).is_ok() { return list.label.clone() }
         }
         i = std.bytes.find_byte(name, i, name.len(), '.') + 1
     }
     ""
+}
+
+// Tailscale's control plane, logs and DERP names resolve on every route and mode.
+priv fn tailscale_host(host: str) -> bool {
+    for suffix in ["tailscale.com", "tailscale.io"] {
+        if host == suffix || host.ends_with(".$suffix") { return true }
+    }
+    false
 }
 
 priv fn override_matches(items: Vec<str>, name: str) -> bool {
@@ -176,12 +190,13 @@ pub fn decide(rules: Rules, device: DevicePolicy, name: str) -> Decision {
     if device.mode == "off" { return Decision { rule: "off" } }
     let host = domain_name(name)
     if host.is_empty() { return Decision { blocked: true, rule: "malformed" } }
+    if tailscale_host(host) { return Decision { rule: "tailscale", explicitly_allowed: true } }
     if host == "use-application-dns.net" { return Decision { blocked: true, rule: "canary" } }
     let allowed = override_matches(device.allow, host)
     if !allowed {
         if override_matches(device.deny, host) { return Decision { blocked: true, rule: "deny" } }
         if device.mode != "filtered" { return Decision { blocked: true, rule: "strict" } }
-        let rule = category(rules, host)
+        let rule = category_for(rules, host, device.block_vpn)
         if !rule.is_empty() { return Decision { blocked: true, rule } }
     }
     let target = safe_search(host)

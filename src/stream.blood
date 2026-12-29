@@ -13,12 +13,14 @@ priv struct Stream {
     data: Vec<u8> = []
     held: Vec<Vec<u8>> = []
     allowed: bool = false
+    // Terminated in the engine: the sign-in page on port 80.
+    portal: bool = false
 }
 
 priv enum Step { Pass, Hold, Release(Hello), Reject, Answer(Vec<u8>), Query(Vec<u8>) }
 
 priv fn stream_step(mut s: Stream, p: Packet, wire: [u8]) -> Step {
-    let dns = p.key.port == 53
+    let dns = p.key.port == 53 || s.portal
     let body = wire[p.offset..]
     if p.flags & 2 != 0 {
         if !body.is_empty() { return .Reject }
@@ -32,6 +34,11 @@ priv fn stream_step(mut s: Stream, p: Packet, wire: [u8]) -> Step {
     if s.data.len() + body.len() > 65537 { return .Reject }
     s.next = advance(s.next, body.len())
     s.data.push_bytes(body)
+    if s.portal {
+        if http_complete(s.data) { return .Query(s.data.clone()) }
+        if s.data.len() > 16384 { return .Reject }
+        return .Answer(reply(wire, p, 16, p.ack, s.next, []))
+    }
     if dns {
         if s.data.len() >= 2 && s.data.len() >= 2 + read16(s.data, 0).to_u64() {
             let .Some(query) = dns_unframe(s.data) else { return .Reject }
