@@ -95,7 +95,18 @@ function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
             if ([IO.File]::Exists($restart)) {
                 [IO.File]::Delete($restart)
                 $reason = 'Hotspot restart failed'
-                $session = Get-AccessPoint (Join-Path $Path 'access-point.dpapi')
+                $access = Join-Path $Path 'access-point.dpapi'
+                $rename = Join-Path $Path 'ap-rename'
+                if ([IO.File]::Exists($rename)) {
+                    # Rename keeps the saved password.
+                    $ssid = [IO.File]::ReadAllText($rename) | ConvertFrom-Json
+                    [IO.File]::Delete($rename)
+                    $old = Get-AccessPoint $access
+                    if ($old -and $ssid -is [string]) {
+                        Save-AccessPoint $access (@{ ssid = $ssid; password = $old.Passphrase } | ConvertTo-Json -Compress)
+                    }
+                }
+                $session = Get-AccessPoint $access
                 Stop-MobileHotspot $Manager
                 Start-MobileHotspot $Manager $session
                 $index = 0

@@ -103,17 +103,26 @@ priv fn settings(mut req: http.Request, root: str, win: str) -> http.Response ne
         12 => {
             let input = req.json<Credentials>() ?? return bad
             if input.ssid.len() > 32 || input.password.len() > 63 { return bad }
-            if input.ssid.is_empty() || input.password.len() < 8 { return bad }
+            if input.ssid.is_empty() || (!input.password.is_empty() && input.password.len() < 8) { return bad }
             for i in 0..input.ssid.len() {
                 if input.ssid.byte(i) < 32 || input.ssid.byte(i) == 127 { return bad }
             }
             for i in 0..input.password.len() {
                 if input.password.byte(i) < 32 || input.password.byte(i) > 126 { return bad }
             }
-            let blob = Vec.filled<u8>(4096, 0)
-            let size = Protection.seal(std.json.encode(input), mut blob)
-            if size == 0 { return failed }
-            std.sys.Fs.write_atomic("$root/access-point.dpapi", blob[..size.to_u64()]) ?? return failed
+            if input.password.is_empty() {
+                // Rename only: the watchdog keeps the saved password, which
+                // only it can decrypt, and applies the new name on restart.
+                std.sys.Fs.write_atomic("$root/ap-rename", std.json.encode(input.ssid)) ?? return failed
+            } else {
+                let blob = Vec.filled<u8>(4096, 0)
+                let size = Protection.seal(std.json.encode(input), mut blob)
+                if size == 0 { return failed }
+                std.sys.Fs.write_atomic("$root/access-point.dpapi", blob[..size.to_u64()]) ?? return failed
+                if std.sys.Fs.exists("$root/ap-rename") ?? false { std.sys.Fs.remove("$root/ap-rename") ?? return failed }
+            }
+            // Restart only after the change is saved, so the new name applies.
+            std.sys.Fs.write_atomic("$root/restart", "1") ?? return failed
         }
         13 => {
             let enable = req.json<bool>() ?? return bad

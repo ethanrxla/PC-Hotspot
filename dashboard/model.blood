@@ -235,11 +235,8 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         .Wifi => {
             let body = std.json.encode(Credentials { ssid: s.ssid.trim(), password: s.password.clone() })
             s.password = ""
-            if s.demo { s.notice = "Demo data. Changes are not sent." }
-            else {
-                send(mut s, "POST", "wifi", body)
-                act(mut s, "ap/restart", "")
-            }
+            // The engine restarts the hotspot itself once the change is saved.
+            act(mut s, "wifi", body)
         }
         .Url(value) => s.url = value
         .AddList => act(mut s, "custom", std.json.encode(s.url.trim()))
