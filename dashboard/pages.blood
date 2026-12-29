@@ -131,13 +131,23 @@ priv fn devices_page(s: State, mut v: ui.View<Msg>) {
                     let m = mac.clone()
                     v.field("alias", "e.g. my-phone", dr.alias, ui.FieldSpec { style: fs }, |move x| .Alias(m.clone(), move x))
                     caps(mut v, "r", "ROUTE VIA")
-                    for i in 0..d.routing.options.wg.len() {
-                        let peer = d.routing.options.wg[i]
-                        let r = "wg:${peer.name}"
-                        if peer.ready {
-                            button(mut v, r, "VPN ${peer.name}", if dr.route == r { 2 } else { 3 }, .Route(mac.clone(), r.clone()))
-                        } else {
-                            txt(mut v, "wg$i", "${peer.name}  ${peer.note}", 12.0, ui.FACE_MEDIUM, EMBER)
+                    let total = d.routing.options.wg.len()
+                    if total > 6 {
+                        let ps = field_style(mut v, s.glass)
+                        v.field("place", "Search $total VPN locations", s.place, ui.FieldSpec { style: ps }, |move x| .Place(move x))
+                    }
+                    let shown = places(d.routing.options.wg, s.place, dr.route)
+                    for i in 0..(shown.len() + 1) / 2 {
+                        v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            for j in i * 2..std.num.min(i * 2 + 2, shown.len()) {
+                                let peer = shown[j]
+                                let r = "wg:${peer.name}"
+                                if peer.ready || peer.idle {
+                                    button(mut v, r, "VPN ${peer.name}", if dr.route == r { 2 } else { 3 }, .Route(mac.clone(), r.clone()))
+                                } else {
+                                    txt(mut v, r, "${peer.name}  ${peer.note}", 12.0, ui.FACE_MEDIUM, EMBER)
+                                }
+                            }
                         }
                     }
                     v.row("route", ui.Box { gap: 6.0, align: .Center }) { mut v =>

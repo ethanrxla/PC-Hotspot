@@ -80,17 +80,38 @@ priv fn wg_note(code: u32) -> str {
     }
 }
 
-priv fn wg_refresh(root: str, mut tunnels: Vec<WgTunnel>, now: u64)
+// The default profile comes first and stays connected. Others connect while a device uses them.
+priv fn wg_order(names: Vec<str>, first: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names { if n == first { out.push(n.clone()) } }
+    for n in names { if n != first { out.push(n.clone()) } }
+    out
+}
+
+priv fn wg_wanted(profiles: Vec<Profile>, name: str) -> bool {
+    for p in profiles { if p.route == "wg:$name" { return true } }
+    false
+}
+
+priv fn wg_refresh(root: str, mut tunnels: Vec<WgTunnel>, profiles: Vec<Profile>, first: str, now: u64)
     needs { Divert, std.sys.Fs } fails { std.sys.IoError } {
     let dir = "$root/wg"
     let status = WgStatus { at: now }
     let next: Vec<WgTunnel> = []
     let info = Vec.filled<u8>(264, 0)
+    let names: Vec<str> = []
     for file in std.sys.Fs.list(dir) ?? [] {
         let name = file.name
-        if !name.ends_with(".conf") || next.len() >= 16 { continue }
+        if !name.ends_with(".conf") || names.len() >= 256 { continue }
         let base = name[..name.len() - 5].clone()
-        if !wg_name_ok(base) { continue }
+        if wg_name_ok(base) { names.push(base) }
+    }
+    for base in wg_order(names, first) {
+        let wanted = status.peers.is_empty() || wg_wanted(profiles, base)
+        if !wanted || next.len() >= 16 {
+            status.peers.push(WgProfile { name: base.clone(), idle: !wanted, note: if wanted { "Too many locations in use" } else { "Connects when picked" } })
+            continue
+        }
         let t = WgTunnel { name: base.clone() }
         for i in 0..tunnels.len() {
             if tunnels[i].name == base {
@@ -98,7 +119,7 @@ priv fn wg_refresh(root: str, mut tunnels: Vec<WgTunnel>, now: u64)
                 break
             }
         }
-        let conf = std.sys.Fs.read("$dir/$name") ?? []
+        let conf = std.sys.Fs.read("$dir/$base.conf") ?? []
         let result = Divert.wg_config(mut t.handle, conf, mut info)
         let code = result & 255
         t.ready = code == 2
@@ -117,7 +138,7 @@ priv fn wg_refresh(root: str, mut tunnels: Vec<WgTunnel>, now: u64)
             let limit: u64 = if t.flows[i].query.is_some() { 8 } else if t.flows[i].proto == 6 { 600 } else { 60 }
             if now > t.flows[i].seen + limit { let _ = t.flows.swap_remove(i) ?? return }
         }
-        status.peers.push(WgProfile { name: base, endpoint: host, ready: t.ready, note: wg_note(code) })
+        status.peers.push(WgProfile { name: base.clone(), endpoint: host, ready: t.ready, note: wg_note(code) })
         next.push(move t)
     }
     for old in mut tunnels {

@@ -14,8 +14,25 @@ test "WireGuard selection is per peer and an unavailable saved peer stays isolat
     assert wg_steer(route, rt_packet("198.51.100.1", 80, 6), Lists {})
     assert !wg_steer("normal", rt_packet("198.51.100.1", 80, 6), Lists {})
     let html = page_portal(PortalView { mac: "", options }, "")
-    assert html.contains("value=\"wg:down\" disabled") && html.contains("Connecting")
-    assert !html.contains("value=\"wg:up\" disabled")
+    assert html.contains("<option disabled value=\"down\">down (Connecting)")
+    assert html.contains("<option selected value=\"up\">up</option>")
+}
+
+test "WireGuard locations connect on demand and the default comes first" {
+    assert wg_order(["DE-Berlin", "US-Boston", "US-Miami"], "US-Miami") == ["US-Miami", "DE-Berlin", "US-Boston"]
+    assert wg_order(["DE-Berlin", "US-Boston"], "missing") == ["DE-Berlin", "US-Boston"]
+    let profiles: Vec<Profile> = [Profile { mac: "02:00:00:00:00:01", policy: DevicePolicy {}, route: "wg:DE-Berlin" }]
+    assert wg_wanted(profiles, "DE-Berlin") && !wg_wanted(profiles, "US-Boston")
+    let options = RouteOptions { wg_ready: true }
+    for i in 0..150 { options.wg.push(WgProfile { name: "XX-Some-Long-Location-$i", ready: i == 0, idle: i != 0 }) }
+    assert canonical_route("vpn", options) == "wg:XX-Some-Long-Location-0"
+    let view = PortalView { mac: "02:00:00:00:00:01", options }
+    // The page is sent in one burst, so it has to fit an ordinary receive window.
+    assert portal_http(rt_request("GET /portal HTTP/1.1\r\nHost: 192.168.137.1\r\n\r\n"), view).response.len() < 32768
+    let pick = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 39\r\n\r\nmode=vpn&place=XX-Some-Long-Location-77"
+    assert portal_http(rt_request(pick), view).choice == "wg:XX-Some-Long-Location-77"
+    let direct = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 42\r\n\r\nmode=normal&place=XX-Some-Long-Location-77"
+    assert portal_http(rt_request(direct), view).choice == "normal"
 }
 
 test "WireGuard keeps filtering before encryption and Tailscale direct" {

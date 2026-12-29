@@ -10,10 +10,11 @@ priv const GATEWAY_IP: str = "192.168.137.1"
 priv const PORTAL_URL: str = "http://192.168.137.1/portal"
 
 @derive(std.Json)
-priv struct RoutingSettings { new_devices: str = "portal" }
+priv struct RoutingSettings { new_devices: str = "portal", vpn: str = "" }
 
+// idle: not connected because no device uses it. Picking it connects it.
 @derive(std.Json)
-priv struct WgProfile { name: str, endpoint: str = "", ready: bool = false, note: str = "Connecting" }
+priv struct WgProfile { name: str, endpoint: str = "", ready: bool = false, idle: bool = false, note: str = "Connecting" }
 
 // What the sign-in page and the admin UI may offer right now.
 @derive(std.Json)
@@ -37,7 +38,7 @@ priv fn valid_default(value: str) -> bool {
     value == "portal" || value == "normal" || value == "tor" || value == "vpn"
 }
 
-// "vpn" is the dashboard's name for the first WireGuard profile.
+// "vpn" is the default WireGuard profile, which wg_refresh always lists first.
 priv fn canonical_route(value: str, options: RouteOptions) -> str {
     if value == "portal" || value == "normal" || value == "tor" { return value.clone() }
     if value == "direct" { return "normal" }
@@ -59,7 +60,7 @@ priv fn route_available(route: str, options: RouteOptions) -> bool {
     if route == "portal" || route == "normal" { return true }
     if route == "tor" { return options.tor }
     for p in options.wg {
-        if route == "wg:${p.name}" { return p.ready }
+        if route == "wg:${p.name}" { return p.ready || p.idle }
     }
     false
 }
@@ -202,7 +203,10 @@ priv fn portal_http(request: [u8], view: PortalView) -> PortalReply {
         let body_at = end + 4
         let body = if body_at <= request.len() { std.text.from_utf8_slice(request[body_at..]) ?? "" } else { "" }
         let form = http.Form.parse(body)
-        let wanted = canonical_route(http.Form.get_cloned(form, "mode") ?? "", view.options)
+        let mode = http.Form.get_cloned(form, "mode") ?? ""
+        let place = http.Form.get_cloned(form, "place") ?? ""
+        if mode == "vpn" && !place.is_empty() { mode = "wg:$place" }
+        let wanted = canonical_route(mode, view.options)
         if view.mac.is_empty() {
             return PortalReply { response: http_response("200 OK", "", page_wait()) }
         }
@@ -264,6 +268,9 @@ input:checked + .row .radio { border-color: #ff2b3f; background: radial-gradient
 .normal { color: #6fd4a0; } .vpn { color: #ff86a6; } .tor { color: #d59bff; }
 .option-title { font-weight: 600; font-size: .95rem; }
 .option-desc { font-size: .8rem; color: #c3a4a8; margin-top: .3rem; padding-left: 1.75rem; }
+.option select { display: none; width: 100%; margin-top: .75rem; padding: .7rem; font-size: 1rem;
+  background: #1c0a0e; color: #f6e7e8; border: 1px solid #45202a; border-radius: 8px; }
+.option:has(input:checked) select { display: block; }
 .submit { display: block; width: 100%; padding: .85rem; background: #7a0c1c; color: #f6e7e8; border: 1px solid #ff2b3f;
   border-radius: 8px; font: inherit; font-weight: 600; cursor: pointer; margin-top: 1.1rem; -webkit-appearance: none; }
 .submit:active { background: #a8142b; }
@@ -285,6 +292,26 @@ priv fn option_html(value: str, kind: str, title: str, desc: str, enabled: bool,
     "<label class=\"$cls\"><input type=\"radio\" name=\"mode\" value=\"${esc(value)}\"$attrs>\n<div class=\"row\"><span class=\"radio\"></span><span class=\"dot $kind\"></span><span class=\"option-title\">${esc(title)}</span></div>\n<div class=\"option-desc\">${esc(desc)}</div></label>\n"
 }
 
+// One radio with a location list inside it. The list shows only while WireGuard is
+// selected, so a location cannot be picked while another route is submitted.
+priv fn places_html(current: str, options: RouteOptions) -> str {
+    let picked = if current.starts_with("wg:") { current[3..].clone() } else { options.wg[0].name.clone() }
+    let any = false
+    let list = "<select name=\"place\" aria-label=\"Location\">"
+    for p in options.wg {
+        let usable = p.ready || p.idle
+        if usable { any = true }
+        list.push(if !usable { "<option disabled" } else if p.name == picked { "<option selected" } else { "<option" })
+        list.push(" value=\"${esc(p.name)}\">${esc(p.name)}")
+        if !usable { list.push(" (${esc(p.note)})") }
+        list.push("</option>")
+    }
+    list.push("</select></label>\n")
+    let desc = if any { "Filtered through WireGuard. Tailscale stays direct." } else { options.wg_note.clone() }
+    let out = option_html("vpn", "vpn", "WireGuard VPN", desc, any, current.starts_with("wg:"))
+    "${out[..out.len() - 9]}$list"
+}
+
 priv fn page_portal(view: PortalView, note: str) -> str {
     let name = if view.ssid.is_empty() { "PC-Hotspot" } else { view.ssid.clone() }
     let current = if view.route.is_empty() || view.route == "portal" { "normal" } else { view.route.clone() }
@@ -298,11 +325,7 @@ priv fn page_portal(view: PortalView, note: str) -> str {
     if view.options.wg.is_empty() {
         body.push(option_html("vpn", "vpn", "WireGuard VPN", view.options.wg_note, false, false))
     }
-    for p in view.options.wg {
-        let route = "wg:${p.name}"
-        let desc = if p.ready { "Filtered through WireGuard. Tailscale stays direct." } else { p.note.clone() }
-        body.push(option_html(route, "vpn", "WireGuard \u{2014} ${p.name}", desc, p.ready, current == route))
-    }
+    if !view.options.wg.is_empty() { body.push(places_html(current, view.options)) }
     let tor_desc = if view.options.tor { "Filtered TCP and DNS through Tor. Tailscale stays direct. Other UDP is blocked." } else { view.options.tor_note.clone() }
     body.push(option_html("tor", "tor", "Tor \u{2014} Anonymous", tor_desc, view.options.tor, current == "tor"))
     body.push("<button type=\"submit\" class=\"submit\">Connect \u{2192}</button>\n</form>\n")
@@ -357,7 +380,7 @@ priv fn routing_request(mut req: http.Request, root: str, win: str) -> http.Resp
             if value != "portal" && !route_available(canonical_route(value, options), options) {
                 return http.Response.json(409, if value == "tor" { options.tor_note.clone() } else { options.wg_note.clone() })
             }
-            store_json("$root/routing.json", RoutingSettings { new_devices: value }) ?? return http.Response.json(500, "cannot save")
+            store_json("$root/routing.json", RoutingSettings { new_devices: value, vpn: routing_settings(root).vpn }) ?? return http.Response.json(500, "cannot save")
             http.Response.json(200, "saved")
         }
         _ => tor_check(route_options(root), win)

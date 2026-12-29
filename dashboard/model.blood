@@ -21,7 +21,7 @@ priv struct Policy { mode: str = "filtered", block_vpn: bool = true, allow: Vec<
 @derive(std.Json)
 priv struct Profile { mac: str, policy: Policy = Policy {}, alias: str = "", route: str = "" }
 @derive(std.Json)
-priv struct WgProfile { name: str, endpoint: str = "", ready: bool = false, note: str = "Connecting" }
+priv struct WgProfile { name: str, endpoint: str = "", ready: bool = false, idle: bool = false, note: str = "Connecting" }
 @derive(std.Json)
 priv struct RouteOptions {
     tor: bool = false
@@ -101,6 +101,7 @@ priv struct State {
     route_note: str = ""
     tor_note: str = ""
     choice: str = "normal"
+    place: str = ""
     queue: Vec<Request> = []
     sent: Vec<Request> = []
     next_id: u64 = 1
@@ -113,7 +114,7 @@ priv enum Msg {
     Edit(str), Alias(str, str), Route(str, str), Apply(str), Mode(str, str), BlockVpn(str, bool), Domain(str), Allow, Deny,
     Kind(str), Result(str), Client(str), Search(str), Pause, Clear, Block(str, str), Unblock(str, str),
     Ssid(str), Password(str), ShowPassword, Wifi, Url(str), AddList, UpdateLists,
-    DefaultRoute(str), SaveRouting, TorCheck, Preview, Choose(str), Connect, Tick
+    DefaultRoute(str), SaveRouting, TorCheck, Preview, Choose(str), Place(str), Connect, Tick
 }
 
 // Masked text fields show bullets. Typing appends, deleting trims, pasting over bullets appends.
@@ -179,6 +180,18 @@ priv fn client_route(d: Snapshot, mac: str) -> str {
         if c.mac == mac { return c.route.clone() }
     }
     "portal"
+}
+
+// Locations to offer for a search: the picked one, then matches, six at most.
+priv fn places(all: Vec<WgProfile>, search: str, route: str) -> Vec<WgProfile> {
+    let out: Vec<WgProfile> = []
+    let q = std.text.ascii_lower_str(search.trim())
+    for p in all { if route == "wg:${p.name}" { out.push(p.clone()) } }
+    for p in all {
+        if out.len() >= 6 { break }
+        if route != "wg:${p.name}" && (q.is_empty() || std.text.ascii_lower_str(p.name).contains(q)) { out.push(p.clone()) }
+    }
+    out
 }
 
 priv fn set_draft(mut s: State, move d: Draft) {
@@ -292,6 +305,7 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         }
         .Preview => s.page = "Portal"
         .Choose(value) => s.choice = value
+        .Place(value) => s.place = value
         .Connect => {
             if s.demo { s.page = "Done" }
             else {
