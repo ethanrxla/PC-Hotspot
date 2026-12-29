@@ -70,7 +70,7 @@ priv fn packet(data: [u8]) -> Option<Packet> {
     .Some(Packet { key, proto, offset: at + len, seq, ack, flags })
 }
 
-priv enum Action { Pass, Stop(str), Dns, Tls, Portal }
+priv enum Action { Pass, Stop(str), Dns, Tls, Portal, Tor }
 
 // Tailscale always works, even with VPN blocking on: its CGNAT and ULA
 // tailnet ranges, its own 192.200.0.0/24 services and direct WireGuard
@@ -99,6 +99,14 @@ priv fn route_classify(p: Packet, device: DevicePolicy, route: str, lists: Lists
         if p.proto == 6 && p.key.port == 80 { return .Portal }
         if (p.proto == 17 && (p.key.port == 67 || p.key.port == 53)) || p.proto == 58 { return .Pass }
         return .Stop("portal")
+    }
+    if route == "tor" {
+        if p.proto == 17 && p.key.sport == 68 && p.key.port == 67 &&
+            (p.key.dst == GATEWAY_IP || p.key.dst == "255.255.255.255") { return .Pass }
+        if p.key.dst.contains(":") { return .Stop("tor-ipv6") }
+        if classify(p, device, lists.rules, lists.doh) is .Stop(reason) { return .Stop(reason) }
+        if p.proto == 6 || (p.proto == 17 && p.key.port == 53) { return .Tor }
+        return .Stop("tor-transport")
     }
     classify(p, device, lists.rules, lists.doh)
 }

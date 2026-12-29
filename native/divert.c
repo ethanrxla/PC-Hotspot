@@ -80,6 +80,7 @@ static Slot *batch;
 static UINT cursor, offset, total;
 static BOOL flush(void);
 // Poll so the watchdog can distinguish an idle network from a stalled loop.
+static DWORD poll_ms = 100;
 int pc_recv(BYTE *out, size_t cap, UINT32 *index, UINT32 *layer) {
     if (batch) return drain(out, cap, index, layer);
     if (!flush()) return -1;
@@ -95,7 +96,7 @@ int pc_recv(BYTE *out, size_t cap, UINT32 *index, UINT32 *layer) {
         s->pending = TRUE;
     }
     HANDLE pair[] = {events[next], events[next ^ 1]};
-    DWORD result = WaitForMultipleObjects(2, pair, FALSE, 100);
+    DWORD result = WaitForMultipleObjects(2, pair, FALSE, poll_ms);
     if (result == WAIT_TIMEOUT) return 0;
     if (result > WAIT_OBJECT_0 + 1) return -1;
     unsigned i = next ^ (result - WAIT_OBJECT_0);
@@ -181,4 +182,14 @@ BOOL pc_watch(void) {
     CloseHandle(pi.hThread);
     monitor = pi.hProcess;
     return TRUE;
+}
+
+void pc_tor_poll(BOOL active) { poll_ms = active ? 5 : 100; }
+// Queued replies can be generated long after the capture batch was drained.
+BOOL pc_queued_reply(BYTE *packet, size_t len, UINT32 index) {
+    Address saved = last;
+    last = (Address){.index=index, .flags=(len && packet[0] >> 4 == 6) ? 16 : 0};
+    BOOL ok = pc_send(packet,len,TRUE);
+    last = saved;
+    return ok;
 }

@@ -30,7 +30,7 @@ priv fn routed_clients(root: str, profiles: Vec<Profile>, new_devices: str, opti
     clients
 }
 
-priv fn dashboard(root: str) -> Dashboard needs { std.sys.Fs, std.sys.Clock } {
+priv fn dashboard(root: str) -> Dashboard needs { Protection, std.sys.Fs, std.sys.Clock } {
     let counters = read_json("$root/counters.json", Counters {})
     let now = seconds()
     let profiles = profiles_at(root) ?? []
@@ -93,6 +93,7 @@ priv fn valid_source(url: str) -> bool {
 }
 
 priv shareable extern service Protection {
+    fn tor_status() -> i32 = "pc_tor_status"
     fn seal(data: [u8], mut output: [u8]) -> u32 = "pc_protect"
 }
 

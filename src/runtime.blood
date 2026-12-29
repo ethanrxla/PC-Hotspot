@@ -1,8 +1,9 @@
 namespace hotspot
 
 
-priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>) -> bool
-    needs { std.sys.Env, std.sys.Process, Divert, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
+priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>,
+    jobs: std.sync.Channel<DnsJob>, answers: std.sync.Channel<DnsJob>) -> bool
+    needs { Protection, std.sys.Env, std.sys.Process, Divert, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
     fails { std.sys.IoError } {
     let .Some(lists) = read_lists(root) else {
         std.sys.Stdio.eprintln("Incomplete feed cache. See lists.json.")
@@ -17,6 +18,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
     }
     defer { let _ = shell_script("stop") }
     let e = Engine {}
+    defer Divert.tor_stop()
     e.counters = read_json("$root/counters.json", Counters {})
     let buffer = Vec.filled<u8>(65575, 0)
     let index: u32 = 0
@@ -30,13 +32,14 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
             if now != tick {
                 if tick == 0 || e.counters.day != now / 86400 { rotate(root, now / 86400)? }
                 if e.counters.day != now / 86400 { e.counters = Counters { day: now / 86400 } }
-                e.cache.alternate = preferences(root).alternate
+                e.alternate = preferences(root).alternate
                 tick = now
                 expire(mut e.streams, now)
                 if snapshots.try_recv() is .Ok(snapshot) { lists = snapshot }
                 e.profiles = profiles_at(root) ?? return false
                 e.clients = read_json<Vec<Client>>("$root/devices.json", [])
                 e.new_devices = routing_settings(root).new_devices
+                tor_supervise(mut e.tor, root, now)
                 e.options = route_options(root)
                 e.ssid = read_json("$root/status.json", Status {}).ssid
                 traffic_tick(mut e.traffic, read_json("$root/status.json", Status {}), e.clients, now)
@@ -45,9 +48,14 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 std.sys.Fs.write_atomic("$root/heartbeat.txt", owner)?
                 if Divert.watch() == 0 { return false }
             }
+            for _ in 0..16 {
+                let .Ok(job) = answers.try_recv() else { break }
+                if !dns_deliver(e, job) { return false }
+            }
+            if !tor_pump(mut e, std.sys.Clock.now() / 1_000_000) { return false }
             let n = Divert.receive(mut buffer, mut index, mut layer)
             if n < 0 { return false }
-            if n > 0 && !dispatch(root, mut e, lists, mut buffer[..n.to_u64()], layer, index)? { return false }
+            if n > 0 && !dispatch(root, mut e, lists, mut buffer[..n.to_u64()], layer, index, jobs)? { return false }
         }
     }
     false
@@ -91,10 +99,16 @@ priv fn run_engine(root: str) -> u8
     let _ = update_lists(root, false, win)
     let snapshots = std.sync.Channel.new<Lists>(1)
     defer std.sync.Channel.release(move snapshots)
+    let jobs = std.sync.Channel.new<DnsJob>(64)
+    let answers = std.sync.Channel.new<DnsJob>(64)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move answers)
     scope {
+        let resolver = fork { dns_worker(jobs, answers) }
         let api = fork { run_api(listener, root, token, win) }
         let updater = fork { refresh(root, snapshots, win) }
-        let _ = capture(root, snapshots, indices) ?? false
+        let _ = capture(root, snapshots, indices, jobs, answers) ?? false
+        std.tasks.Task.cancel(move resolver)
         std.tasks.Task.cancel(move api)
         std.tasks.Task.cancel(move updater)
     }

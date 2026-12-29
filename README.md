@@ -1,6 +1,6 @@
 # PC-Hotspot for Windows
 
-PC-Hotspot monitors devices connected to Windows Mobile Hotspot. Tell users before they join. The engine records device identifiers, DNS names, visible TLS server names, decisions and matching rules locally in the administrator-only ProgramData directory. Logs rotate after seven days by default. DNS queries for allowed names go to Cloudflare Families. No request logs are uploaded.
+PC-Hotspot monitors devices connected to Windows Mobile Hotspot. Tell users before they join. The engine records device identifiers, DNS names, visible TLS server names, decisions and matching rules locally in the administrator-only ProgramData directory. Logs rotate after seven days by default. Allowed DNS queries use Cloudflare Families on Direct and the portal. Tor clients use Tor's resolver. No request logs are uploaded.
 
 ## Build
 
@@ -67,7 +67,15 @@ The dashboard is a Blood port of the original Python templates: Overview, Device
 
 In the browser you can select dashboard text such as Requests rows, device names, IPs and domains. Drag to select, double-click for a word, triple-click for a whole cell, Ctrl+A to select everything and Escape to clear. Copy with Ctrl+C or by right-clicking the selection and choosing Copy. Selection and highlighting are done in Blood (`ui.TextSelect` in the fork). JavaScript only measures glyph widths and writes the copied text to the clipboard.
 
-Windows Mobile Hotspot does not report per-device signal or download bytes, and apps cannot set its channel. Those cells show a dash. Per-device upload bytes come from the engine's packet counters, hotspot totals and throughput from the ICS adapter statistics. Tor, WireGuard and captive-portal routing arrive with Job C: their controls call `/api/route`, `/api/routing/default`, `/api/route/tor-check` and `/api/portal/choose`, which answer 501 until then. Claude analysis is Phase 2. The portal page is built and testable with `/?demo&portal`, but the engine does not serve it to hotspot clients yet.
+Windows Mobile Hotspot does not report per-device signal or download bytes, and apps cannot set its channel. Those cells show a dash. Per-device upload bytes come from the engine's packet counters, hotspot totals and throughput from the ICS adapter statistics. The gateway serves the sign-in page at http://192.168.137.1/portal.
+
+## Optional Tor routing
+
+Run `.\scripts\fetch-deps.ps1 -Tor` from the checkout before installing. Keep the verified `build\tor` directory beside the engine, including the licence files. The installer stages it when present. The engine owns the child in a kill-on-close Windows job and stores its state under `%ProgramData%\PC-Hotspot\tor`. Loopback ports 39050 (SOCKS) and 39053 (DNS) must be free. The dashboard and portal show bootstrap progress. A saved Tor route stays blocked during restart.
+
+Only the selected client's IPv4 TCP and filtered DNS A lookups use Tor. Other DNS types return no data. Client DNS uses authenticated SOCKS RESOLVE so the device's circuit isolation also covers DNS. Direct Tailscale and DERP exceptions still apply, as do local DHCP and the gateway page. Other UDP and IPv6 are blocked. Local filtering and request logs still apply. This does not give a browser Tor Browser's fingerprint protection.
+
+The engine terminates TCP in the packet path without a proxy listener on the hotspot interface. It limits the pool to 512 flows and each direction to 65,535 queued bytes per flow. Gaps prompt a cumulative ACK and the sender retransmits. The browser dashboard's Tor check queries check.torproject.org through SOCKS. Verify the phone independently after choosing Tor.
 
 | | |
 |---|---|
@@ -85,4 +93,4 @@ New clients use filtered mode. Per-device allows take priority over denies. Stri
 
 Only clients on this PC hotspot are covered. Keep the Xfinity Wi-Fi password private. No packet flag identifies adult content. Disguised VPNs over 443, cellular data and content on allowed sites can bypass these controls. Use Screen Time, Family Link or Microsoft Family on devices too.
 
-See [verification and benchmark procedure](notes/engine-verification.md). Full-list throughput and RSS are pending verification. Python performance was not compared. [Last Python version](https://github.com/ethanrxla/PC-Hotspot/commit/c2be861). Phase 2 covers Tor and WireGuard routing, the Discord bot and AI traffic analysis.
+See [verification and benchmark procedure](notes/engine-verification.md). Full-list throughput and RSS are pending verification. Python performance was not compared. [Last Python version](https://github.com/ethanrxla/PC-Hotspot/commit/c2be861). Phase 2 covers WireGuard routing, the Discord bot and AI traffic analysis.

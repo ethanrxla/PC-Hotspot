@@ -1,0 +1,48 @@
+namespace hotspot
+
+// Direct and portal lookups run outside capture. Tor never enters this queue.
+priv struct DnsJob {
+    q: DnsQuery
+    target: str
+    mac: str
+    header: Vec<u8>
+    p: Packet
+    ack: u32
+    index: u32
+    alternate: bool
+    queued: u64
+    data: Vec<u8> = []
+}
+
+priv fn dns_worker(jobs: std.sync.Channel<DnsJob>, answers: std.sync.Channel<DnsJob>) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let cache = Resolver {}
+    while true {
+        let job = jobs.recv() ?? return false
+        if std.sys.Clock.now() > job.queued + 2_000_000_000 { continue }
+        cache.alternate = job.alternate
+        job.data = resolve(mut cache, job.q, job.target)
+        if answers.send(move job).is_err() { return false }
+    }
+    false
+}
+
+priv fn dns_deliver(e: Engine, job: DnsJob) -> bool needs { Divert } {
+    let mac = identity(e.clients, job.p.key.src)
+    if mac != job.mac || effective_route(saved_route(e.profiles, mac), e.new_devices, e.options) == "tor" { return true }
+    if job.p.proto == 17 {
+        let answer = if job.data.len() > job.q.udp_size.to_u64() { dns_truncated(job.q) } else { job.data.clone() }
+        let out = reply(job.header, job.p, 0, 0, 0, answer)
+        return Divert.queued_reply(mut out, job.index) != 0
+    }
+    let data = dns_frame(job.data)
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + 1200, data.len())
+        let flags: u8 = if end == data.len() { 25 } else { 16 }
+        let out = reply(job.header, job.p, flags, advance(job.p.ack, at), job.ack, data[at..end])
+        if Divert.queued_reply(mut out, job.index) == 0 { return false }
+        at = end
+    }
+    true
+}
