@@ -21,7 +21,7 @@ priv struct Policy { mode: str = "filtered", block_vpn: bool = true, allow: Vec<
 @derive(std.Json)
 priv struct Profile { mac: str, policy: Policy = Policy {}, alias: str = "", route: str = "" }
 @derive(std.Json)
-priv struct WgProfile { name: str, endpoint: str = "" }
+priv struct WgProfile { name: str, endpoint: str = "", ready: bool = false, note: str = "Connecting" }
 @derive(std.Json)
 priv struct RouteOptions {
     tor: bool = false
@@ -174,10 +174,9 @@ priv fn draft(s: State, mac: str) -> Draft {
 }
 
 // The route the engine applies now: the saved choice or the default for new devices.
-// WireGuard profiles show as "vpn" on the dashboard.
 priv fn client_route(d: Snapshot, mac: str) -> str {
     for c in d.clients {
-        if c.mac == mac { return if c.route.starts_with("wg:") { "vpn" } else { c.route.clone() } }
+        if c.mac == mac { return c.route.clone() }
     }
     "portal"
 }

@@ -1,0 +1,13 @@
+[package]
+name = "hotspot_wg"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+boringtun = "=0.7.1"
+base64 = "=0.22.1"
+ipnet = "=2.11.0"

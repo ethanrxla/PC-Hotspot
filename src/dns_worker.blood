@@ -29,7 +29,9 @@ priv fn dns_worker(jobs: std.sync.Channel<DnsJob>, answers: std.sync.Channel<Dns
 
 priv fn dns_deliver(e: Engine, job: DnsJob) -> bool needs { Divert } {
     let mac = identity(e.clients, job.p.key.src)
-    if mac != job.mac || effective_route(saved_route(e.profiles, mac), e.new_devices, e.options) == "tor" { return true }
+    let route = wg_device_route(e, mac, job.p)
+    // Never hand a direct answer to a device that has since moved to a tunnel.
+    if mac != job.mac || route == "tor" || route.starts_with("wg:") { return true }
     if job.p.proto == 17 {
         let answer = if job.data.len() > job.q.udp_size.to_u64() { dns_truncated(job.q) } else { job.data.clone() }
         let out = reply(job.header, job.p, 0, 0, 0, answer)

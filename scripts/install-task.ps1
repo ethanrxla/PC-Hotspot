@@ -17,6 +17,9 @@ $files = @(
 if (Test-Path -LiteralPath (Join-Path $repo 'build\tor\tor.exe')) {
     $files += @('tor.exe','tor.txt','libevent.txt','openssl.txt','zlib.txt' | ForEach-Object { "build\tor\$_" })
 }
+if (Test-Path -LiteralPath (Join-Path $repo 'build\hotspot_wg.dll')) {
+    $files += @('build\hotspot_wg.dll', 'build\WireGuard-LICENSE.txt')
+}
 $files += @("index.html","surface.wasm","host.js","window.js","render.js","abi.js","trap.js","editor.js","bridge.js" | ForEach-Object { "build\web\$_" })
 foreach ($file in $files) {
     if (!(Test-Path -LiteralPath (Join-Path $repo $file) -PathType Leaf)) { throw "Missing $file" }

@@ -145,6 +145,7 @@ priv fn page_head(mut v: ui.View<Msg>, title: str, sub: str) {
 }
 
 priv fn route_color(route: str) -> u32 {
+    if route.starts_with("wg:") { return PINK }
     match route {
         "portal" => GOLD
         "tor" => PLUM
@@ -154,6 +155,7 @@ priv fn route_color(route: str) -> u32 {
 }
 
 priv fn route_name(route: str) -> str {
+    if route.starts_with("wg:") { return route[3..].clone() }
     match route {
         "portal" => "Portal"
         "tor" => "Tor"

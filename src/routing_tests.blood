@@ -120,6 +120,7 @@ test "the sign-in page lists Direct, WireGuard and Tor and saves only available 
     view.options.wg = [WgProfile { name: "home" }]
     assert portal_http(rt_request(wg), view).choice.is_empty()
     view.options.wg_ready = true
+    view.options.wg[0].ready = true
     assert portal_http(rt_request(wg), view).choice == "wg:home"
     assert portal_http(rt_request("garbage"), view).choice.is_empty()
 }

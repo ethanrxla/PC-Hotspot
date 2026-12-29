@@ -34,6 +34,7 @@ static Slot slot[2];
 static Address last;
 static HANDLE events[2];
 static unsigned next;
+static BOOL wg_active;
 DWORD pc_open(BOOL dry, const char *network, const char *forward) {
     const char *filters[] = {network, forward};
     HMODULE dll = LoadLibraryExW(L"WinDivert.dll", NULL,
@@ -96,7 +97,8 @@ int pc_recv(BYTE *out, size_t cap, UINT32 *index, UINT32 *layer) {
         s->pending = TRUE;
     }
     HANDLE pair[] = {events[next], events[next ^ 1]};
-    DWORD result = WaitForMultipleObjects(2, pair, FALSE, poll_ms);
+    DWORD wait = wg_active && poll_ms > 2 ? 2 : poll_ms;
+    DWORD result = WaitForMultipleObjects(2, pair, FALSE, wait);
     if (result == WAIT_TIMEOUT) return 0;
     if (result > WAIT_OBJECT_0 + 1) return -1;
     unsigned i = next ^ (result - WAIT_OBJECT_0);
@@ -149,7 +151,7 @@ BOOL pc_send(BYTE *packet, size_t len, int reply) {
     if (reply) {
         if (reply == 1) {
             a.layer = 0;
-            a.flags = 2 | (a.flags & 16);
+            a.flags = 2 | ((packet[0] >> 4) == 6 ? 16 : 0);
         }
         if (!checksums(packet, (UINT)len, &a, 0)) return FALSE;
     }
@@ -192,4 +194,26 @@ BOOL pc_queued_reply(BYTE *packet, size_t len, UINT32 index) {
     BOOL ok = pc_send(packet,len,TRUE);
     last = saved;
     return ok;
+}
+
+/* Optional in-process BoringTun binding. Called only on the capture thread. */
+static UINT32 (*configure_peer)(UINT64 *, const BYTE *, size_t, BYTE *, size_t);
+static UINT32 (*transfer)(UINT64, BYTE *, size_t, int);
+UINT32 pc_wg_config(UINT64 *slot, const BYTE *data, size_t n, BYTE *info, size_t cap) {
+    if (!configure_peer) {
+        HMODULE dll = LoadLibraryExW(L"hotspot_wg.dll", NULL,
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dll) return 6;
+        transfer = (void *)GetProcAddress(dll, "wg_packet");
+        configure_peer = (void *)GetProcAddress(dll, "wg_config");
+        if (!configure_peer || !transfer) { configure_peer = NULL; FreeLibrary(dll); return 6; }
+    }
+    UINT32 result = configure_peer(slot, data, n, info, cap);
+    wg_active |= *slot != 0;
+    return result;
+}
+UINT32 pc_wg_packet(UINT64 slot, BYTE *data, size_t len, int send) {
+    if (!transfer || !slot) return 0;
+    if (send && !checksums(data, (UINT)len, NULL, 0)) return 0;
+    return transfer(slot, data, len, send);
 }

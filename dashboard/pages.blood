@@ -131,8 +131,17 @@ priv fn devices_page(s: State, mut v: ui.View<Msg>) {
                     let m = mac.clone()
                     v.field("alias", "e.g. my-phone", dr.alias, ui.FieldSpec { style: fs }, |move x| .Alias(m.clone(), move x))
                     caps(mut v, "r", "ROUTE VIA")
+                    for i in 0..d.routing.options.wg.len() {
+                        let peer = d.routing.options.wg[i]
+                        let r = "wg:${peer.name}"
+                        if peer.ready {
+                            button(mut v, r, "VPN ${peer.name}", if dr.route == r { 2 } else { 3 }, .Route(mac.clone(), r.clone()))
+                        } else {
+                            txt(mut v, "wg$i", "${peer.name}  ${peer.note}", 12.0, ui.FACE_MEDIUM, EMBER)
+                        }
+                    }
                     v.row("route", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        for r in ["portal", "normal", "tor", "vpn"] {
+                        for r in ["portal", "normal", "tor"] {
                             button(mut v, r, route_name(r), if dr.route == r { 2 } else { 3 }, .Route(mac.clone(), r.clone()))
                         }
                         v.space()
@@ -495,7 +504,7 @@ priv fn routing_page(s: State, mut v: ui.View<Msg>) {
                         border_w: 1.0, border: .Some(rgb(if on { BLOOD } else { EDGE }))
                     })
                     v.row_ix(i, ui.Box { gap: 14.0, style: rs, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
-                        v.on_click(.DefaultRoute(values[i].clone()))
+                        if i != 1 || s.data.routing.options.wg_ready { v.on_click(.DefaultRoute(values[i].clone())) }
                         radio(mut v, "radio", on)
                         v.col("text", ui.Box { gap: 3.0 }) { mut v =>
                             txt(mut v, "t", titles[i], 14.0, ui.FACE_SEMIBOLD, INK)
@@ -534,7 +543,7 @@ priv fn routing_page(s: State, mut v: ui.View<Msg>) {
                         lines(mut v, "t", ["Add a WireGuard profile: drop a .conf file into", "%ProgramData%\\PC-Hotspot\\wg\\ (name = route name)."], 13.0, MUTED)
                     }
                     for i in 0..o.wg.len() {
-                        txt(mut v, "p$i", "${o.wg[i].name}  \u{00B7}  ${if o.wg[i].endpoint.is_empty() { "no endpoint" } else { o.wg[i].endpoint.clone() }}", 13.0, ui.FACE_MONO, INK)
+                        txt(mut v, "p$i", "${o.wg[i].name}  ${o.wg[i].note}  \u{00B7}  ${if o.wg[i].endpoint.is_empty() { "no endpoint" } else { o.wg[i].endpoint.clone() }}", 13.0, ui.FACE_MONO, INK)
                     }
                     if !o.wg.is_empty() && !o.wg_ready { txt(mut v, "note", o.wg_note, 13.0, ui.FACE_MEDIUM, EMBER) }
                 }
@@ -590,7 +599,7 @@ priv fn portal_option(s: State, mut v: ui.View<Msg>, ix: u64, c: Choice) {
         radius: 10.0, border_w: 1.0, border: .Some(rgb(if on { BLOOD } else { EDGE }))
     })
     v.col_ix(ix, ui.Box { gap: 4.0, style: st, pad: ui.Insets.xy(16.0, 13.0) }) { mut v =>
-        v.on_click(.Choose(value.clone()))
+        if value != "vpn" || s.demo || s.data.routing.options.wg_ready { v.on_click(.Choose(value.clone())) }
         v.row("t", ui.Box { gap: 12.0, align: .Center }) { mut v =>
             radio(mut v, "radio", on)
             dot(mut v, "kind", route_color(value))
