@@ -27,6 +27,16 @@ pub fn edit_surface(id: u64, field: u64, ns: u64, basis: u64, op: u32, anchor: u
     ok
 }
 
+// Canvas glyph advances for the last frame's runs, so Blood's text selection hit-tests and
+// highlights the glyphs the browser drew (pkg/ui/web window.js calls this before each step).
+@export("measure_surface")
+pub fn measure_surface(id: u64, data: [f32]) -> bool {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return false }
+    let repaint = b.surface.measure(data)
+    let _ = std.hot.try_box_put(id, move b)
+    repaint
+}
+
 // Host glue entry points. The browser passes its query string once, then drains Blood's request
 // queue, performs each fetch and hands the status and body back.
 priv fn copy_out(raw: str, mut out: [u8]) -> u32 {

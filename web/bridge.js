@@ -1,6 +1,10 @@
 // Host glue for the Blood dashboard. Blood (surface.wasm) owns every page, the request queue,
 // the GLSL, the background uniforms and the chart vertices. This file only moves bytes.
-import {drawQuads2d, labels} from './render.js'
+import {drawQuads2d, labels, setMeasureScale} from './render.js'
+
+// Labels paint at 94% of Blood's run size (below); text selection measures glyphs at the same size.
+const LABEL_SCALE = 0.94
+setMeasureScale(LABEL_SCALE)
 
 const enc = new TextEncoder(), dec = new TextDecoder()
 const SCRATCH = 524288
@@ -138,8 +142,13 @@ export async function renderer(back) {
       ctx.canvas.width = back.width = Math.round(w * s)
       ctx.canvas.height = back.height = Math.round(h * s)
     }
-    drawQuads2d(planes[0], f, w, h, s)
-    labels(planes[1], f.runs.map(r => ({...r, size: r.size * 0.94})), w, h, s)
+    // Base shapes under the base text; overlay shapes (Blood's selection Copy menu, popovers)
+    // and their text paint over both.
+    const runs = f.runs.map(r => ({...r, size: r.size * LABEL_SCALE}))
+    drawQuads2d(planes[0], f, w, h, s, 'base')
+    labels(planes[1], runs, w, h, s, 'base')
+    drawQuads2d(planes[1], f, w, h, s, 'overlay', false)
+    labels(planes[1], runs, w, h, s, 'overlay', false)
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
     planes.forEach((ctx, i) => {
       gl.bindTexture(gl.TEXTURE_2D, textures[i])
