@@ -39,7 +39,7 @@ priv fn record(root: str, mut stats: Counters, mac: str, p: Packet, kind: str, n
     append_event(root, Event {
         ts: seconds(), mac: mac.clone(), ip: p.key.src.clone(), kind: kind.clone(),
         name: name.clone(), blocked: d.blocked, rule: d.rule.clone()
-    })?
+    }) ?? { stats.log_errors += 1 }
 }
 
 priv fn answer_dns(root: str, mut e: Engine, rules: Rules, device: DevicePolicy, mac: str,
@@ -175,7 +175,7 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
     let s = if pos < e.streams.len() {
         e.streams.swap_remove(pos) ?? return false
     } else {
-        if e.streams.len() >= 2048 { return reject(wire, p) }
+        if !stream_room(e.streams, mac) { return reject(wire, p) }
         Stream { key: p.key.clone(), mac: mac.clone(), index, layer, seen: now, next: advance(p.seq, 1), portal }
     }
     if syn {

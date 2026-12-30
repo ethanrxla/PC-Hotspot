@@ -95,3 +95,16 @@ test "portal save refuses unreadable profiles instead of restoring stale state" 
         assert std.sys.Fs.read_text("profiles.json")? == "broken"
     }
 }
+
+test "bounded log tail skips partial lines and write failures preserve filtering" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = "xxxxxxxx"
+        for _ in 0..15 { data = "$data$data" }
+        std.sys.Fs.write_atomic("large", "$data\nrecent\n")?
+        assert recent_text("large") == "recent\n"
+        let stats = Counters {}
+        std.sys.Fs.write_atomic("file", "no directory")?
+        record("file", mut stats, "a", rt_packet("192.0.2.1", 53, 17), "dns", "example.test", Decision { blocked: true, rule: "test" })?
+        assert stats.blocked == 1 && stats.log_errors == 1
+    }
+}

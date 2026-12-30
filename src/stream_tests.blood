@@ -50,3 +50,14 @@ test "stream state stays bound to its lease and expires" {
     expire(mut flows, 26)
     assert flows.is_empty()
 }
+
+test "one lease cannot exhaust stream slots for another" {
+    let streams: Vec<Stream> = []
+    for i in 0..256 {
+        let p = rt_packet("192.0.2.1", 443, 6)
+        p.key.sport = i.to_u16()
+        streams.push(Stream { key: p.key.clone(), mac: "a", layer: 0, index: 1, seen: 1, next: 1 })
+    }
+    assert !stream_room(streams, "a")
+    assert stream_room(streams, "b")
+}

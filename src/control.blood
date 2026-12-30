@@ -42,6 +42,7 @@ priv struct Counters {
     dns: u64 = 0
     sni: u64 = 0
     forwarded: u64 = 0
+    log_errors: u64 = 0
     external_dns: u64 = 0
     day: u64 = 0
 }
@@ -133,9 +134,29 @@ priv fn store_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails 
 }
 
 priv fn append_event(root: str, event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open("$root/requests-${event.ts / 86400}.jsonl", .Append)?
+    let path = "$root/requests-${event.ts / 86400}.jsonl"
+    let line = "${std.json.encode(event)}\n"
+    if line.len() > 8192 { return }
+    // Single capture writer. Replace a full daily segment atomically.
+    if std.sys.Fs.exists(path)? && std.sys.Fs.lstat(path)?.len > 8388608 - line.len() {
+        std.sys.Fs.write_atomic(path, line)?
+        return
+    }
+    let fd = std.sys.Fs.open(path, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, "${std.json.encode(event)}\n")?
+    std.sys.Fs.write_all(fd, line)?
+}
+
+priv fn recent_text(path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) ?? return ""
+    let size = std.num.min(stat.len, 131072)
+    if size == 0 { return "" }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return ""
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, stat.len - size, size) ?? return ""
+    let start = if size < stat.len { std.bytes.find_byte(bytes, 0, size, 10) + 1 } else { 0 }
+    if start >= size { return "" }
+    std.text.from_utf8_slice(bytes[start..]) ?? ""
 }
 
 priv fn rotate(root: str, day: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -154,7 +175,7 @@ priv fn tail(root: str) -> Vec<Event> needs { std.sys.Fs, std.sys.Clock } {
     let out: Vec<Event> = []
     for ago in 0..preferences(root).days {
         if ago > day { break }
-        let text = std.sys.Fs.read_text("$root/requests-${day - ago}.jsonl") ?? continue
+        let text = recent_text("$root/requests-${day - ago}.jsonl")
         let end = text.len()
         while end > 0 {
             let start = end - 1

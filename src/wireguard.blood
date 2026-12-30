@@ -179,7 +179,9 @@ priv fn wg_port(mut t: WgTunnel, p: Packet, mac: str, client: u32, now: u64, mov
         }
         if p.proto == 6 && p.flags & 2 == 0 { return 0 }
     }
-    if t.flows.len() >= 4096 { return 0 }
+    let used: u64 = 0
+    for flow in t.flows { if flow.mac == mac { used += 1 } }
+    if used >= 512 || t.flows.len() >= 4096 { return 0 }
     let port = t.next
     t.next = if port == 65535 { 16384 } else { port + 1 }
     for f in t.flows { if f.port == port { return 0 } }

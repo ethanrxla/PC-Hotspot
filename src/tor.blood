@@ -228,6 +228,9 @@ priv fn tor_input(root: str, mut e: Engine, rules: Rules, device: DevicePolicy, 
     let f = if pos < e.tor.flows.len() {
         e.tor.flows.swap_remove(pos) ?? return false
     } else {
+        let used: u64 = 0
+        for flow in e.tor.flows { if flow.mac == mac { used += 1 } }
+        if used >= 128 { return reject(wire, p) }
         if (!udp && !syn) || e.tor.flows.len() >= 512 { return reject(wire, p) }
         let header: Vec<u8> = []
         header.push_bytes(wire[..p.offset])
