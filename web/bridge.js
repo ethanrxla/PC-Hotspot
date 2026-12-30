@@ -30,6 +30,9 @@ export function connect(e, handle, redraw) {
   wasm = {e, handle, scratch: e.blood_alloc(SCRATCH, 16)}
   give(e, enc.encode(location.search), (p, n) => e.dashboard_boot(handle, p, n))
   redraw()
+  const key = 'pc-hotspot.session'
+  let session = ''
+  try { session = localStorage.getItem(key) || '' } catch {}
   let busy = false
   setInterval(async () => {
     if (busy) return
@@ -40,9 +43,16 @@ export function connect(e, handle, redraw) {
     let status = 0, body = ''
     try {
       const res = await fetch('/api/' + r.path, {
-        method: r.method, body: r.method === 'POST' ? r.body : undefined, cache: 'no-store', redirect: 'error',
-        headers: {Authorization: 'Bearer ' + r.token, 'Content-Type': 'application/json'}})
+        credentials: 'omit', mode: 'same-origin', method: r.method, body: r.method === 'POST' ? r.body : undefined, cache: 'no-store', redirect: 'error',
+        headers: {Authorization: 'Bearer ' + (r.token || session), 'Content-Type': 'application/json'}})
       status = res.status
+      if (r.path === 'status' && res.ok) {
+        session = res.headers.get('X-Dashboard-Session') || ''
+        try { localStorage.setItem(key, session) } catch {}
+      } else if (status === 403 && !r.token) {
+        session = ''
+        try { localStorage.removeItem(key) } catch {}
+      }
       body = await res.text()
     } catch {}
     give(e, enc.encode(body), (p, n) => e.dashboard_load(handle, BigInt(r.id), status, p, n))

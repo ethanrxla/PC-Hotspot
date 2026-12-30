@@ -52,7 +52,7 @@ try {
 .\build\pc-hotspot.exe run
 ```
 
-Wait for the first feed download. From another elevated window run `build\dashboard.exe` or open [the loopback dashboard](http://127.0.0.1:9090/). Enter the current contents of `%ProgramData%\PC-Hotspot\admin.token` in the browser. Keep this bearer token private. It changes on each start. Use `/?demo` for synthetic data. Apply & Restart Hotspot in Network Settings saves the credentials and asks the watchdog to stop and start sharing.
+Wait for the first feed download. From another elevated window run `build\dashboard.exe` or open [the loopback dashboard](http://127.0.0.1:9090/). Enter the current contents of `%ProgramData%\PC-Hotspot\admin.token` in the browser. Keep this bearer token private. The first upgrade rotates any token previously used in cookies. The browser remembers a separate credential in local storage for this exact origin. Clear site data to forget this browser. Delete `browser.token` alongside `admin.token` to revoke remembered sessions immediately, then restart to rotate both credentials. Use `/?demo` for synthetic data. Apply & Restart Hotspot in Network Settings saves the credentials and asks the watchdog to stop and start sharing.
 
 For unattended startup, stop the manual instance, verify sharing has stopped and run the following from a trusted build.
 

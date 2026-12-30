@@ -31,9 +31,9 @@ test "control rejects DNS rebinding, foreign origins and missing tokens" {
     assert !authorized(headers, "test")
 }
 
-test "a remembered sign-in cookie authorizes only the current token" {
+test "legacy cookies confer no admin authority" {
     let headers = AdminHeaders { host: "127.0.0.1:9090", cookie: "theme=dark; pch_admin=test" }
-    assert authorized(headers, "test")
+    assert !authorized(headers, "test")
     assert !authorized(headers, "other")
     headers.cookie = "pch_admin="
     assert !authorized(headers, "")
