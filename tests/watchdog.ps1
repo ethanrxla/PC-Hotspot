@@ -13,6 +13,11 @@ function Assert-Result([bool]$Ok, [string]$Case) {
 # heartbeat reader, JSON serialization, OUI lookup and DPAPI round trip.
 function Start-MobileHotspot($Manager, $Session) {
     $Manager.TetheringOperationalState = 'On'
+    if ($Manager.RestartTest) {
+        Assert-Result ([IO.File]::ReadAllText("$work/devices.json") -eq '[]') 'restart starts empty'
+        Assert-Result ($Manager.Acknowledged) 'capture cleared before sharing'
+        $Manager.Delay = 2
+    }
     $Manager.Started = $true
 }
 
@@ -24,7 +29,10 @@ function Stop-MobileHotspot($Manager) {
     $Manager.TetheringOperationalState = 'Off'
 }
 
-function Get-HotspotIndex { return 123 }
+function Get-HotspotIndex {
+    if ($manager.Delay -gt 0) { $manager.Delay--; return 0 }
+    return 123
+}
 function Get-NetAdapter { throw "mock" }
 function Get-NetNeighbor { return @() }
 
@@ -34,12 +42,17 @@ $manager = [pscustomobject]@{
     Started = $false
     FailSnapshot = $false
     Retries = 0
+    RestartTest = $false
+    Acknowledged = $false
+    Delay = 0
+    Polls = 0
+    DiscoveryWaits = 0
 }
 $manager | Add-Member ScriptMethod GetCurrentAccessPointConfiguration { return @{} }
 $manager | Add-Member ScriptMethod GetTetheringClients {
     if ($this.FailSnapshot) { throw 'Simulated device query failure' }
     [pscustomobject]@{
-        MacAddress = '02' + ('-00' * 5)
+        MacAddress = if ($this.Acknowledged) { '02' + ('-00' * 4) + '-01' } else { '02' + ('-00' * 5) }
         HostNames = @(
             @{ Type = 'DomainName'; DisplayName = 'phone.test' },
             @{ Type = 'Ipv4'; CanonicalName = '192.0.2.2' }
@@ -52,6 +65,27 @@ $process = [pscustomobject]@{
     HasExited = $false
 }
 $process | Add-Member ScriptMethod WaitForExit {
+    if ($manager.RestartTest) {
+        $rows = [IO.File]::ReadAllText("$work/devices.json")
+        if ($manager.TetheringOperationalState -eq 'Off') {
+            Assert-Result ($rows -eq '[]') 'clear leases before acknowledgment'
+            $manager.Polls++
+            if ($manager.Polls -eq 2) {
+                [IO.File]::Copy("$work/leases.reset", "$work/leases.ack", $true)
+                [IO.File]::Delete("$work/leases.reset")
+                $manager.Acknowledged = $true
+            }
+            return $false
+        }
+        if ($args[0] -eq 250) {
+            Assert-Result ($rows -eq '[]') 'no lease during delayed discovery'
+            $manager.DiscoveryWaits++
+            return $false
+        }
+        $fresh = $rows | ConvertFrom-Json
+        Assert-Result ($fresh.ip -eq '192.0.2.2' -and $fresh.mac -eq ('02' + (':00' * 4) + ':01')) 'fresh owner of reused address'
+        return $true
+    }
     $state = [IO.File]::ReadAllText("$work/status.json") | ConvertFrom-Json
     Assert-Result ($state.hotspot -and $state.ifindex -eq 123) 'active hotspot interface'
     $clients = [IO.File]::ReadAllText("$work/devices.json")
@@ -115,9 +149,16 @@ try {
     try { Invoke-HotspotWatchdog $process $manager $work } catch { $rejected = $true }
     $final = [IO.File]::ReadAllText("$work/status.json") | ConvertFrom-Json
     Assert-Result ($rejected -and !$final.hotspot -and $final.reason -eq 'Device monitor failed') 'monitor exception closes sharing'
+    $manager.FailSnapshot = $false
+    $manager.RestartTest = $true
+    $manager.TetheringOperationalState = 'On'
+    [IO.File]::WriteAllText("$work/restart", '')
+    [IO.File]::WriteAllText("$work/leases.ack", 'previous')
+    Invoke-HotspotWatchdog $process $manager $work
+    Assert-Result ($manager.DiscoveryWaits -eq 2) 'wait for new adapter'
     Write-Output 'Watchdog, device snapshot and credentials checks passed.'
 } finally {
-    foreach ($name in 'access-point.dpapi','heartbeat.txt','status.json','devices.json') {
+    foreach ($name in 'access-point.dpapi','heartbeat.txt','status.json','devices.json','restart','leases.reset','leases.ack') {
         [IO.File]::Delete((Join-Path $work $name))
     }
     [IO.Directory]::Delete($work)

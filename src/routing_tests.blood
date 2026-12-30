@@ -164,6 +164,50 @@ test "a sign-in page flow is answered by the engine" {
     assert stream_step(mut s, data, wire) is .Query(q) && q.len() == req.len()
 }
 
+test "restart blocks Direct and DNS until a fresh lease identifies the reused address" {
+    provide { std.sys.MemFs } {
+        let dns = rt_packet("192.0.2.1", 53, 17)
+        let web = rt_packet("192.0.2.1", 80, 6)
+        let old = Client { mac: "02:00:00:00:00:01", ip: dns.key.src.clone(), hostname: "", vendor: "" }
+        let fresh = Client { mac: "02:00:00:00:00:02", ..old.clone() }
+        let e = Engine { clients: [old.clone()] }
+        assert set_route(mut e.profiles, old.mac, "normal")
+        assert set_route(mut e.profiles, fresh.mac, "tor")
+        e.tickets.push(Ticket { mac: old.mac.clone(), ip: old.ip.clone(), value: "old", until: 180 })
+        let before = wg_device_route(e, identity(e.clients, old.ip), web)
+        assert before == "normal"
+        assert route_classify(web, DevicePolicy {}, before, Lists {}) is .Pass
+        assert route_classify(dns, DevicePolicy {}, before, Lists {}) is .Dns
+
+        std.sys.Fs.write_atomic("devices.json", "[]")?
+        std.sys.Fs.write_atomic("leases.reset", "next")?
+        for tick in 1..4 {
+            refresh_leases(".", mut e, tick)?
+            assert (std.sys.Fs.read_text("leases.ack") ?? "") == "next"
+            assert e.clients.is_empty() && e.tickets.is_empty()
+            let pending = wg_device_route(e, identity(e.clients, old.ip), web)
+            assert route_classify(web, DevicePolicy {}, pending, Lists {}) is .Stop(_)
+            assert route_classify(dns, DevicePolicy {}, pending, Lists {}) is .Stop(_)
+        }
+        store_json<Vec<Client>>("devices.json", [fresh])?
+        refresh_leases(".", mut e, 4)?
+        let after = wg_device_route(e, identity(e.clients, old.ip), web)
+        assert after == "tor" && e.tickets.is_empty()
+        assert route_classify(web, DevicePolicy {}, after, Lists {}) is .Tor
+        assert route_classify(dns, DevicePolicy {}, after, Lists {}) is .Tor
+    }
+}
+
+test "portal waits without a selectable form until a ticket exists" {
+    for path in ["/", "/portal"] {
+        let req = rt_request("GET $path HTTP/1.1\r\nHost: 192.168.137.1\r\n\r\n")
+        for mac in ["", "02:00:00:00:00:01"] {
+            let body = rt_text(portal_http(req, PortalView { mac: mac.clone() }).response)
+            assert body.contains(page_wait()) && !body.contains("<form")
+        }
+    }
+}
+
 test "unresolved leases never inherit Direct or direct DNS" {
     let p = rt_packet("192.0.2.1", 53, 17)
     let c = Client { mac: "02:00:00:00:00:01", ip: p.key.src.clone(), hostname: "", vendor: "" }

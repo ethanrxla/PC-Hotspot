@@ -252,7 +252,8 @@ priv fn portal_http(request: [u8], view: PortalView) -> PortalReply {
         return PortalReply { response: http_response("405 Method Not Allowed", "Allow: GET, POST\r\n", "") }
     }
     if path == "/portal" || path == "/" {
-        return PortalReply { response: http_response("200 OK", "", page_portal(view, "")) }
+        let body = if view.nonce.is_empty() { page_wait() } else { page_portal(view, "") }
+        return PortalReply { response: http_response("200 OK", "", body) }
     }
     PortalReply { response: redirect_to_portal() }
 }

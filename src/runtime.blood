@@ -1,6 +1,22 @@
 namespace hotspot
 
 
+priv fn refresh_leases(root: str, mut e: Engine, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The watchdog holds devices.json empty through acknowledgment and
+    // adapter discovery. Never load a snapshot while a reset is pending.
+    if std.sys.Fs.exists("$root/leases.reset")? {
+        let generation = std.sys.Fs.read("$root/leases.reset")?
+        e.clients.clear()
+        e.tickets.clear()
+        e.streams.clear()
+        std.sys.Fs.remove("$root/leases.reset")?
+        std.sys.Fs.write_atomic("$root/leases.ack", generation)?
+        return
+    }
+    e.clients = read_json<Vec<Client>>("$root/devices.json", [])
+    prune_tickets(mut e.tickets, e.clients, now)
+}
+
 priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>,
     jobs: std.sync.Channel<DnsJob>, answers: std.sync.Channel<DnsJob>) -> bool
     needs { Protection, std.sys.Env, std.sys.Process, Divert, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
@@ -39,8 +55,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 expire(mut e.streams, now)
                 if snapshots.try_recv() is .Ok(snapshot) { lists = snapshot }
                 e.profiles = profiles_at(root) ?? return false
-                e.clients = read_json<Vec<Client>>("$root/devices.json", [])
-                prune_tickets(mut e.tickets, e.clients, now)
+                refresh_leases(root, mut e, now)?
                 let settings = routing_settings(root)
                 e.new_devices = settings.new_devices.clone()
                 tor_supervise(mut e.tor, root, now)

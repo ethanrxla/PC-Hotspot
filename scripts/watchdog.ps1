@@ -69,6 +69,24 @@ function Test-EngineHeartbeat($Engine, [string]$Path) {
     return $false
 }
 
+# Only capture can confirm that its in-memory leases and tickets are gone.
+# A previous restart's acknowledgment must never authorize this start.
+function Reset-HotspotLeases($Engine, [string]$Path) {
+    Write-HotspotJson "$Path/devices.json" @()
+    $generation = [guid]::NewGuid().ToString('N')
+    Write-HotspotBytes "$Path/leases.reset" ([Text.Encoding]::ASCII.GetBytes($generation))
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.Elapsed.TotalSeconds -lt 10) {
+        if ($Engine.WaitForExit(100)) { throw 'Engine exited during lease reset' }
+        if ([IO.File]::Exists("$Path/leases.ack") -and
+            [IO.File]::ReadAllText("$Path/leases.ack") -ceq $generation) {
+            if (Test-EngineHeartbeat $Engine "$Path/heartbeat.txt") { return }
+            break
+        }
+    }
+    throw 'Capture did not confirm lease reset'
+}
+
 function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
     $heartbeat = Join-Path $Path 'heartbeat.txt'
     $devices = Join-Path $Path 'devices.json'
@@ -98,7 +116,7 @@ function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
             if (!(Test-EngineHeartbeat $Engine $heartbeat)) { break }
             $reason = 'Mobile Hotspot turned off'
             if ($Manager.TetheringOperationalState -eq 'Off') {
-                Write-HotspotJson $devices @()
+                Reset-HotspotLeases $Engine $Path
                 if ($Engine.WaitForExit(2000) -or !(Test-EngineHeartbeat $Engine $heartbeat)) { break }
                 Start-MobileHotspot $Manager $session
                 $index = 0
@@ -141,6 +159,7 @@ function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
                 }
                 $session = Get-AccessPoint $access
                 Stop-MobileHotspot $Manager
+                Reset-HotspotLeases $Engine $Path
                 Start-MobileHotspot $Manager $session
                 $index = 0
                 $waiting.Restart()
