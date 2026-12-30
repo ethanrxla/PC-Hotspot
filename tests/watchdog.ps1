@@ -25,6 +25,7 @@ function Stop-MobileHotspot($Manager) {
 }
 
 function Get-HotspotIndex { return 123 }
+function Get-NetAdapter { throw "mock" }
 function Get-NetNeighbor { return @() }
 
 $manager = [pscustomobject]@{
@@ -34,6 +35,7 @@ $manager = [pscustomobject]@{
     FailSnapshot = $false
     Retries = 0
 }
+$manager | Add-Member ScriptMethod GetCurrentAccessPointConfiguration { return @{} }
 $manager | Add-Member ScriptMethod GetTetheringClients {
     if ($this.FailSnapshot) { throw 'Simulated device query failure' }
     [pscustomobject]@{
@@ -83,12 +85,13 @@ try {
     try { Invoke-HotspotWatchdog $process $manager $work } catch { $rejected = $true }
     Assert-Result ($rejected -and !$manager.Started) 'stale heartbeat prevents startup'
     [IO.File]::WriteAllText($heartbeat, "$PID")
-    $manager.Retries = 1
+    $manager.Retries = 4
     Invoke-HotspotWatchdog $process $manager $work
     $final = [IO.File]::ReadAllText("$work/status.json") | ConvertFrom-Json
     Assert-Result ($manager.Started -and !$final.hotspot -and $final.reason -eq 'Engine stopped') 'engine exit and stop retry'
     Assert-Result ([IO.File]::ReadAllText("$work/devices.json") -eq '[]') 'clear stale clients'
     $process.HasExited = $false
+    $manager.Retries = 4
     $manager.FailSnapshot = $true
     $rejected = $false
     try { Invoke-HotspotWatchdog $process $manager $work } catch { $rejected = $true }

@@ -16,7 +16,9 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
         std.sys.Stdio.eprintln("WinDivert open failed ($err)")
         return false
     }
-    defer { let _ = shell_script("stop") }
+    defer {
+        while !shell_script("stop") { Divert.retry_delay() }
+    }
     let e = Engine {}
     defer Divert.tor_stop()
     e.counters = read_json("$root/counters.json", Counters {})
@@ -70,7 +72,8 @@ priv fn shell_script(script: str) -> bool needs { std.sys.Env, std.sys.Process }
     cmd.args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", if script == "stop" { "scripts/hotspot.ps1" } else { "scripts/$script.ps1" }]
     if script == "stop" { cmd.args.push("stop") }
     let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    result.is_some()
+    let .Some(outcome) = result else { return false }
+    outcome.status == .Code(0) && !outcome.timed_out
 }
 
 priv fn run_engine(root: str) -> u8

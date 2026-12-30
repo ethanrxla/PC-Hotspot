@@ -1,6 +1,7 @@
 #requires -Version 5.1
 param(
     [int]$EnginePid,
+    [long]$Network, [long]$Forward,
     [string]$Root = (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'PC-Hotspot'),
     [switch]$ScheduledMonitor
 )
@@ -14,7 +15,7 @@ function Invoke-TaskMonitor([string]$ScriptPath, [int]$ProcessId) {
     $exe = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
     $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow = [uint16]0}
     $options = @{
-        CommandLine = '"{0}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}" -EnginePid {2} -ScheduledMonitor' -f $exe, $ScriptPath, $ProcessId
+        CommandLine = '"{0}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}" -EnginePid {2} -ScheduledMonitor -Network {3} -Forward {4}' -f $exe, $ScriptPath, $ProcessId, $Network, $Forward
         CurrentDirectory = Split-Path -Parent $ScriptPath
         ProcessStartupInformation = $startup
     }
@@ -129,13 +130,9 @@ function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
         }
     } finally {
         # Never let a file error, stale PID, or failed device refresh bypass stop.
-        for ($attempt = 1; ; $attempt++) {
+        while ($true) {
             try { Stop-MobileHotspot $Manager; break }
             catch {
-                if ($attempt -ge 3) {
-                    Write-HotspotJson $status (Get-HotspotStatus $Manager 0 'Could not stop Mobile Hotspot')
-                    throw
-                }
                 Start-Sleep -Milliseconds 500
             }
         }
@@ -155,5 +152,32 @@ try {
     # Hold the process handle throughout to avoid PID reuse races.
     $null = $engine.Handle
     if ($engine.ProcessName -ne 'pc-hotspot') { throw 'Unexpected engine process.' }
-    Invoke-HotspotWatchdog $engine (Get-HotspotManager) $Root
+    $manager = Get-HotspotManager
+    try {
+        # Keep both capture queues open in the independent monitor. On engine
+        # death no reader remains, so queued and overflowing packets drop.
+        # Raw handles intentionally live until this process exits after stop.
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CaptureGuard {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr source, IntPtr handle, IntPtr target,
+        out IntPtr copy, uint access, bool inherit, uint options);
+    public static void Hold(IntPtr source, long value) {
+        IntPtr copy;
+        if (value <= 0 || !DuplicateHandle(source, new IntPtr(value), new IntPtr(-1),
+                out copy, 0, false, 2)) throw new InvalidOperationException("Capture guard unavailable");
+    }
+}
+'@
+        [CaptureGuard]::Hold($engine.Handle, $Network)
+        [CaptureGuard]::Hold($engine.Handle, $Forward)
+        Invoke-HotspotWatchdog $engine $manager $Root
+    } finally {
+        while ($true) {
+            try { Stop-MobileHotspot $manager; break }
+            catch { Start-Sleep -Milliseconds 500 }
+        }
+    }
 } finally { $engine.Dispose() }
