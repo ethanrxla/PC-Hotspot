@@ -9,7 +9,7 @@ test "WireGuard selection is per peer and an unavailable saved peer stays isolat
     assert !route_available("wg:down", options)
     assert !route_available("wg:missing", options)
     let missing = Engine { new_devices: "vpn" }
-    assert wg_device_route(missing, "", rt_packet("192.0.2.1", 53, 17)) == "wg:"
+    assert wg_device_route(missing, "02:00:00:00:00:01", rt_packet("192.0.2.1", 53, 17)) == "wg:"
     let route = effective_route("wg:missing", "normal", options)
     assert wg_steer(route, rt_packet("198.51.100.1", 80, 6), Lists {})
     assert !wg_steer("normal", rt_packet("198.51.100.1", 80, 6), Lists {})

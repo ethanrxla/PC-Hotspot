@@ -20,7 +20,8 @@ priv fn identity(clients: Vec<Client>, ip: str) -> str {
     for c in clients {
         if c.ip == ip || c.ipv6.contains(ip) {
             if !mac.is_empty() { return "" }
-            mac = c.mac.clone()
+            mac = mac_text(c.mac)
+            if mac.is_empty() { return "" }
         }
     }
     mac

@@ -27,16 +27,11 @@ priv struct WgTunnel {
     flows: Vec<WgFlow> = []
 }
 
-// A missing default profile must not send DNS to the portal resolver.
-// A temporary IPv6 address can precede its lease in the device snapshot.
-priv fn wg_device_route(e: Engine, mac: str, p: Packet) -> str {
+// Only positively identified clients may inherit a network default.
+priv fn wg_device_route(e: Engine, mac: str, _p: Packet) -> str {
+    if mac.is_empty() { return "unresolved" }
     let saved = saved_route(e.profiles, mac)
     if saved.is_empty() && e.new_devices == "vpn" && e.options.wg.is_empty() { return "wg:" }
-    if mac.is_empty() && p.key.src.contains(":") && p.proto != 58 {
-        for profile in e.profiles {
-            if profile.route.starts_with("wg:") { return "wg:" }
-        }
-    }
     effective_route(saved, e.new_devices, e.options)
 }
 

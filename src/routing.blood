@@ -65,7 +65,7 @@ priv fn route_available(route: str, options: RouteOptions) -> bool {
     false
 }
 
-// Saved choice beats the default. An unidentified device (no MAC yet) gets the default.
+// Saved choice beats the default. The caller gates unidentified leases separately.
 priv fn effective_route(saved: str, fallback: str, options: RouteOptions) -> str {
     let route = if saved.is_empty() { fallback.clone() } else { saved.clone() }
     if route == "vpn" { route = canonical_route(route, options) }

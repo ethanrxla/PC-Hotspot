@@ -163,3 +163,16 @@ test "a sign-in page flow is answered by the engine" {
     let data = Packet { flags: 24, seq: 101, ack: 5001, offset: 40, ..p }
     assert stream_step(mut s, data, wire) is .Query(q) && q.len() == req.len()
 }
+
+test "unresolved leases never inherit Direct or direct DNS" {
+    let p = rt_packet("192.0.2.1", 53, 17)
+    let c = Client { mac: "02:00:00:00:00:01", ip: p.key.src.clone(), hostname: "", vendor: "" }
+    let e = Engine { new_devices: "normal" }
+    assert set_route(mut e.profiles, c.mac, "tor")
+    for clients in [e.clients.clone(), [c.clone(), c.clone()]] {
+        let r = wg_device_route(e, identity(clients, c.ip), p)
+        assert route_classify(p, DevicePolicy {}, r, Lists {}) is .Stop(_)
+        assert route_classify(rt_packet(GATEWAY_IP, 80, 6), DevicePolicy {}, r, Lists {}) is .Portal
+    }
+    assert wg_device_route(e, identity([c], p.key.src), p) == "tor"
+}
