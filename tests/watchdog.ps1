@@ -65,6 +65,24 @@ $process | Add-Member ScriptMethod WaitForExit {
 $heartbeat = Join-Path $work 'heartbeat.txt'
 $access = Join-Path $work 'access-point.dpapi'
 try {
+    # Exercise the real handle guard with an inert event in place of a
+    # capture queue. Either surviving owner keeps the kernel object alive.
+    Initialize-CaptureGuard
+    foreach ($death in 'engine','monitor') {
+        $original = [Threading.ManualResetEvent]::new($true)
+        $copy = [Threading.ManualResetEvent]::new($false)
+        try {
+            $held = [CaptureGuard]::Hold([Diagnostics.Process]::GetCurrentProcess().Handle, $original.SafeWaitHandle.DangerousGetHandle().ToInt64())
+            $copy.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($held, $true)
+            if ($death -eq 'engine') {
+                $original.Dispose()
+                Assert-Result $copy.WaitOne(0) 'monitor owns guard after engine exit'
+            } else {
+                $copy.Dispose()
+                Assert-Result $original.WaitOne(0) 'engine still guards after monitor exit'
+            }
+        } finally { $original.Dispose(); $copy.Dispose() }
+    }
     $vendors = Import-HotspotVendors
     Assert-Result ($vendors.Count -gt 6000 -and !$vendors.ContainsKey('020000')) 'public prefixes only'
     $candidate = @{ssid = [guid]::NewGuid().ToString('N'); password = [guid]::NewGuid().ToString('N')}

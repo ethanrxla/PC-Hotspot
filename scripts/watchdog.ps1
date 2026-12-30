@@ -8,6 +8,27 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\hotspot.ps1" -Root $Root -EnginePid $EnginePid
 
+function Initialize-CaptureGuard {
+        # Keep both capture queues open in the independent monitor. On engine
+        # death no reader remains, so queued and overflowing packets drop.
+        # Raw handles intentionally live until this process exits after stop.
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CaptureGuard {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr source, IntPtr handle, IntPtr target,
+        out IntPtr copy, uint access, bool inherit, uint options);
+    public static IntPtr Hold(IntPtr source, long value) {
+        IntPtr copy;
+        if (value <= 0 || !DuplicateHandle(source, new IntPtr(value), new IntPtr(-1),
+                out copy, 0, false, 2)) throw new InvalidOperationException("Capture guard unavailable");
+        return copy;
+    }
+}
+'@
+}
+
 function Invoke-TaskMonitor([string]$ScriptPath, [int]$ProcessId) {
     # Task Scheduler can kill an entire job object. Win32_Process.Create runs
     # outside the caller's job, so this monitor can finish stopping tethering.
@@ -154,25 +175,9 @@ try {
     if ($engine.ProcessName -ne 'pc-hotspot') { throw 'Unexpected engine process.' }
     $manager = Get-HotspotManager
     try {
-        # Keep both capture queues open in the independent monitor. On engine
-        # death no reader remains, so queued and overflowing packets drop.
-        # Raw handles intentionally live until this process exits after stop.
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class CaptureGuard {
-    [DllImport("kernel32.dll", SetLastError=true)]
-    static extern bool DuplicateHandle(IntPtr source, IntPtr handle, IntPtr target,
-        out IntPtr copy, uint access, bool inherit, uint options);
-    public static void Hold(IntPtr source, long value) {
-        IntPtr copy;
-        if (value <= 0 || !DuplicateHandle(source, new IntPtr(value), new IntPtr(-1),
-                out copy, 0, false, 2)) throw new InvalidOperationException("Capture guard unavailable");
-    }
-}
-'@
-        [CaptureGuard]::Hold($engine.Handle, $Network)
-        [CaptureGuard]::Hold($engine.Handle, $Forward)
+        Initialize-CaptureGuard
+        $null = [CaptureGuard]::Hold($engine.Handle, $Network)
+        $null = [CaptureGuard]::Hold($engine.Handle, $Forward)
         Invoke-HotspotWatchdog $engine $manager $Root
     } finally {
         while ($true) {
