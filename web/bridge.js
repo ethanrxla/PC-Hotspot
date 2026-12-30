@@ -33,6 +33,8 @@ export function connect(e, handle, redraw) {
   const key = 'pc-hotspot.session'
   let session = ''
   try { session = localStorage.getItem(key) || '' } catch {}
+  // Before the first UI input there may be no Blood timer scheduled.
+  setInterval(() => e.dashboard_idle(handle), 2000)
   let busy = false
   setInterval(async () => {
     if (busy) return
