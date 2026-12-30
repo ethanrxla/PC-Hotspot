@@ -45,6 +45,21 @@ test "Tailscale passes even when VPN blocking or strict mode would stop it" {
     assert classify(ts_packet("198.51.100.4", 41641, 6), strict, r, Rules {}) is .Stop(_)
 }
 
+test "the hotspot answers pings to itself only" {
+    let ping: Vec<u8> = [69,0,0,32,0,1,0,0,63,1,9,9,192,168,137,9,192,168,137,1,8,0,7,7,0,5,0,6,1,2,3,4]
+    let .Some(p) = packet(ping) else { assert false; return }
+    let pong = echo_reply(ping, p)
+    let .Some(q) = packet(pong) else { assert false; return }
+    assert q.key.src == GATEWAY_IP && q.key.dst == p.key.src && pong[20] == 0
+    for i in 24..32 { assert pong[i] == ping[i] }
+    ping[20] = 0
+    assert echo_reply(ping, p).is_empty()
+    ping[20] = 8
+    ping[19] = 2
+    let .Some(other) = packet(ping) else { assert false; return }
+    assert echo_reply(ping, other).is_empty()
+}
+
 test "IPv4 SYN reset and UDP DNS reply swap endpoints" {
     let syn: Vec<u8> = [69,0,0,40,0,0,0,0,64,6,0,0,192,0,2,7,198,51,100,9,
         156,64,1,187,255,255,255,255,0,0,0,0,80,2,0,0,0,0,0,0]
@@ -102,4 +117,96 @@ test "a DHCP reply without a DNS server gains this PC, others stay as they are" 
     bare[0] = 1
     let request = reply(header, ask, 0, 0, 0, bare)
     assert dhcp_dns(request, packet(request) ?? return).is_empty()
+}
+
+test "a returning device is known from its DHCP lease before Windows lists it" {
+    let header = Vec.filled<u8>(20, 0)
+    header[0] = 69
+    let ask = Packet { proto: 17, key: FlowKey { src: "0.0.0.0", dst: "192.168.137.1", sport: 68, port: 67 }, offset: 28 }
+    let body = Vec.filled<u8>(236, 0)
+    body[0] = 2
+    body[1] = 1
+    body[2] = 6
+    let ip: Vec<u8> = [192, 168, 137, 74]
+    let hw: Vec<u8> = [2, 0, 0, 0, 0, 0xab]
+    for i in 0..4 { body[16 + i] = ip[i] }
+    for i in 0..6 { body[28 + i] = hw[i] }
+    body.push_u32_be(0x63825363)
+    let options: Vec<u8> = [53, 1, 5, 255]
+    body.push_bytes(options)
+    let wire = reply(header, ask, 0, 0, 0, body)
+    let lease = dhcp_lease(wire, packet(wire) ?? return, 100) ?? Lease { mac: "", ip: "", at: 0 }
+    assert lease.mac == "02:00:00:00:00:ab" && lease.ip == "192.168.137.74"
+
+    let e = Engine { profiles: [Profile { mac: lease.mac.clone(), policy: DevicePolicy {}, route: "normal" }] }
+    let probe = rt_packet("17.253.13.138", 80, 6)
+    probe.key.src = lease.ip.clone()
+    assert wg_device_route(e, identity(e.clients, probe.key.src), probe) == "portal"
+    learn_lease(mut e, lease)
+    assert wg_device_route(e, identity(e.clients, probe.key.src), probe) == "normal"
+    // Still known on the next refresh, never doubled, and forgotten if Windows never lists it.
+    e.clients = with_leases([], mut e.leases, 105)
+    assert identity(e.clients, lease.ip) == lease.mac
+    let listed: Vec<Client> = [Client { mac: lease.mac.clone(), ip: lease.ip.clone(), hostname: "iPhone", vendor: "" }]
+    assert with_leases(listed, mut e.leases, 106).len() == 1
+    assert with_leases([], mut e.leases, 115).is_empty()
+
+    // An offer is not a lease, and truncated options are refused.
+    body[242] = 2
+    let offer = reply(header, ask, 0, 0, 0, body)
+    assert dhcp_lease(offer, packet(offer) ?? return, 100) is .None
+    for n in 0..243 {
+        let cut = reply(header, ask, 0, 0, 0, body[..n])
+        assert dhcp_lease(cut, packet(cut) ?? return, 100) is .None
+    }
+}
+
+test "WinRT can list a returning phone before its IPv4 address" {
+    let l = Lease { mac: "02:00:00:00:00:11", ip: "192.168.137.74", at: 110 }
+    let phone = Client { mac: l.mac.clone(), ip: "", ipv6: ["fd00::7"], hostname: "phone", vendor: "vendor" }
+    let e = Engine { clients: [phone.clone()] }
+    learn_lease(mut e, l)
+    assert e.clients.len() == 1 && identity(e.clients, "fd00::7") == l.mac
+    assert e.clients[0].hostname == "phone" && e.clients[0].vendor == "vendor"
+    let joined = with_leases([phone.clone()], mut e.leases, 111)
+    assert joined.len() == 1 && identity(joined, l.ip) == l.mac
+    assert identity(joined, "fd00::7") == l.mac
+    let other = Client { mac: "02:00:00:00:00:12", ip: l.ip.clone(), hostname: "", vendor: "" }
+    let claimed = with_leases([phone.clone(), other.clone()], mut e.leases, 112)
+    assert identity(claimed, l.ip) == other.mac
+    let newer = phone.clone()
+    newer.ip = "192.168.137.90"
+    assert identity(with_leases([newer], mut e.leases, 113), l.ip).is_empty()
+    assert identity(with_leases([phone], mut e.leases, 125), l.ip).is_empty()
+}
+
+test "public DNS and web policy do not depend on a UDP source port" {
+    let d = DevicePolicy {}
+    let lists = Lists {}
+    let q = ts_packet("198.51.100.4", 53, 17)
+    q.key.sport = 41641
+    assert route_classify(q, d, "normal", lists) is .Dns
+    assert route_classify(q, d, "wg:sample", lists) is .Dns
+    assert route_classify(q, d, "tor", lists) is .Tor
+    q.key.port = 443
+    assert route_classify(q, d, "normal", lists) is .Stop(rule) && rule == "quic"
+    q.key.port = 853
+    assert route_classify(q, d, "normal", lists) is .Stop(rule) && rule == "encrypted-dns"
+}
+
+test "QUIC rejection stays on the hotspot and quotes no application data" {
+    let data: Vec<u8> = [69,0,0,30,0,0,0,0,64,17,0,0,192,168,137,13,203,0,113,5,
+                         156,64,1,187,0,10,0,0,99,99]
+    let .Some(p) = packet(data) else { assert false; return }
+    let msg = quic_unreachable(data, p)
+    let .Some(reply_packet) = packet(msg) else { assert false; return }
+    assert msg.len() == 56 && msg[20] == 3 && msg[21] == 3
+    assert reply_packet.proto == 1 && reply_packet.key.dst == p.key.src
+    assert reply_packet.key.src == GATEWAY_IP
+    for i in 0..28 { assert msg[28 + i] == data[i] }
+    data[16] = 224
+    assert quic_unreachable(data, p).is_empty()
+    data[16] = 203
+    data[12] = 10
+    assert quic_unreachable(data, p).is_empty()
 }

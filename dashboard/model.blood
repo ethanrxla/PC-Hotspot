@@ -107,6 +107,7 @@ priv struct State {
     next_id: u64 = 1
     polling: bool = false
     reduced: bool = false
+    bar: Bar = Bar {}
 }
 
 priv enum Msg {

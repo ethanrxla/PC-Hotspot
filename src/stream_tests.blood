@@ -35,9 +35,16 @@ test "TLS release waits for contiguous bytes and still requires policy approval"
         let rules = Rules {}
         assert add_list(mut rules, "category", false, "fixture.example") == 1
         assert stream_step(mut s, p, wire[30..]) is .Release(h) && hello_policy(rules, DevicePolicy {}, h).blocked
-        let ech = Hello { name: "outer.example", ech: true }
-        assert hello_policy(rules, DevicePolicy {}, ech).blocked
-        assert !hello_policy(rules, DevicePolicy { allow: ["outer.example"] }, ech).blocked
+        // Chrome's decoy ECH: an ordinary site passes, a listed site stays blocked.
+        assert !hello_policy(rules, DevicePolicy {}, Hello { name: "chatgpt.com", ech: true }).blocked
+        assert hello_policy(rules, DevicePolicy {}, Hello { name: "fixture.example", ech: true }).blocked
+        // Real ECH hides the site behind a front name.
+        for front in ["cloudflare-ech.com", "a.Cloudflare-ECH.com"] {
+            let ech = Hello { name: front.clone(), ech: true }
+            assert hello_policy(rules, DevicePolicy {}, ech).rule == "ech"
+            assert !hello_policy(rules, DevicePolicy { allow: ["cloudflare-ech.com"] }, ech).blocked
+        }
+        assert !hello_policy(rules, DevicePolicy {}, Hello { name: "notcloudflare-ech.com", ech: true }).blocked
     }
 }
 

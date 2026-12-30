@@ -7,12 +7,54 @@ priv struct Engine {
     streams: Vec<Stream> = []
     counters: Counters = Counters {}
     clients: Vec<Client> = []
+    leases: Vec<Lease> = []
+    quic_errors: u64 = 0
+    guard_error: u32 = 0
     profiles: Vec<Profile> = []
     traffic: Traffic = Traffic {}
     // Routing, refreshed every second from routing.json, the supervised Tor child and wg/.
     new_devices: str = "portal"
     options: RouteOptions = RouteOptions {}
     ssid: str = ""
+}
+
+// An address Windows just handed out. Its device list takes a second or two to
+// catch up, and until then a returning device would look new and get the sign-in page.
+priv struct Lease { mac: str, ip: str, at: u64 }
+
+priv fn learn_lease(mut e: Engine, lease: Lease) {
+    e.leases.retain(|l| l.mac != lease.mac && l.ip != lease.ip)
+    e.leases.push(lease.clone())
+    // A renewal must not throw away Windows' IPv6 addresses or device details.
+    e.clients.retain(|c| c.mac == lease.mac || c.ip != lease.ip)
+    for c in mut e.clients {
+        if c.mac == lease.mac {
+            c.ip = lease.ip.clone()
+            return
+        }
+    }
+    e.clients.push(Client { mac: lease.mac.clone(), ip: lease.ip.clone(), hostname: "", vendor: "" })
+}
+
+// During association WinRT can report the MAC before it has an IPv4 address.
+// Use the short DHCP bridge for that gap only, never over a conflicting owner.
+priv fn with_leases(listed: Vec<Client>, mut leases: Vec<Lease>, now: u64) -> Vec<Client> {
+    leases.retain(|l| now >= l.at && now - l.at < 15)
+    let out = listed.clone()
+    for l in leases {
+        let taken = false
+        for c in out { if c.ip == l.ip { taken = true } }
+        if taken { continue }
+        let known = false
+        for c in mut out {
+            if c.mac == l.mac {
+                known = true
+                if c.ip.is_empty() { c.ip = l.ip.clone() }
+            }
+        }
+        if !known { out.push(Client { mac: l.mac.clone(), ip: l.ip.clone(), hostname: "", vendor: "" }) }
+    }
+    out
 }
 
 priv fn identity(clients: Vec<Client>, ip: str) -> str {
@@ -118,11 +160,17 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
     needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(p) = packet(wire) else { return true }
     if p.proto == 17 && p.key.sport == 67 && p.key.src == GATEWAY_IP {
+        if dhcp_lease(wire, p, seconds()) is .Some(lease) {
+            learn_lease(mut e, lease)
+            wg_guard(mut e, lists)
+        }
         let fixed = dhcp_dns(wire, p)
         if fixed.is_empty() { return Divert.send(mut wire, 0) != 0 }
         std.sys.Stdio.eprintln("dhcp added the missing DNS server")
         return Divert.send(mut fixed, 2) != 0
     }
+    let pong = echo_reply(wire, p)
+    if !pong.is_empty() { return inject_reply(move pong) }
     if layer == 1 { e.counters.forwarded += 1 }
     let mac = identity(e.clients, p.key.src)
     count_upload(mut e.traffic, mac, wire.len())
@@ -134,7 +182,17 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
         .Pass => return wg_forward(mut e.wg, route, tunnel, mac, mut wire, seconds())
         .Stop(rule) => {
             // A device on the sign-in page retries constantly: don't flood the request log.
-            if rule != "portal" { record(root, mut e.counters, mac, p, "transport", p.key.dst, Decision { rule, blocked: true })? }
+            if rule != "portal" { record(root, mut e.counters, mac, p, "transport", p.key.dst, Decision { rule: rule.clone(), blocked: true })? }
+            // The HTTPS inspection path requires TCP. Signal locally so clients
+            // can try it without waiting through repeated QUIC timeouts.
+            if rule == "quic" && !mac.is_empty() && e.quic_errors < 8 {
+                let msg = quic_unreachable(wire, p)
+                if !msg.is_empty() {
+                    e.quic_errors += 1
+                    let _ = inject_reply(move msg)
+                    return true
+                }
+            }
             return reject(wire, p)
         }
         .Dns => {
@@ -157,7 +215,12 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
     }
     let syn = p.flags & 2 != 0
     if !syn && pos == e.streams.len() {
-        if dns && wire.len() == p.offset { return true }
+        if dns && wire.len() == p.offset {
+            // The answer already closed our side. Acknowledge the device's close,
+            // or it keeps repeating it.
+            if p.flags & 1 != 0 { return inject_reply(reply(wire, p, 16, p.ack, advance(p.seq, 1), [])) }
+            return true
+        }
         return reject(wire, p)
     }
     let s = if pos < e.streams.len() {

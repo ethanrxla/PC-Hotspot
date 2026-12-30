@@ -5,6 +5,8 @@ pub struct Lists {
     doh: Rules = Rules {}
     // Tailscale DERP relays from login.tailscale.com/derpmap/default: an allow-list.
     derp: Rules = Rules {}
+    // The same IPv4 relays, packed for the leak guard.
+    derp4: Vec<u8> = []
 }
 
 priv struct Feed {
@@ -37,6 +39,7 @@ priv fn feeds() -> Vec<Feed> {
     let sb = "$gh/StevenBlack/hosts/master/extensions/porn"
     [
         Feed { name: "hagezi-nsfw", url: "$hz/adblock/nsfw.txt", minimum: 100000, adblock: true },
+        Feed { name: "bon-appetit", url: "$gh/Bon-Appetit/porn-domains/main/meta.json", minimum: 100000 },
         Feed { name: "oisd-nsfw", url: "https://nsfw.oisd.nl/", minimum: 100000, adblock: true },
         Feed { name: "hagezi-bypass", url: "$hz/adblock/doh-vpn-proxy-bypass.txt", minimum: 5000, adblock: true },
         Feed { name: "stevenblack-bigdargon", url: "$sb/bigdargon/hosts", minimum: 500 },
@@ -69,6 +72,56 @@ priv fn fetch_feed(feed: Feed, win: str) -> Option<str> needs { std.sys.Process 
     let .Ok(body) = try std.text.from_utf8(result.stdout) else { return .None }
     if !body.ends_with("\n200") { return .None }
     .Some(body[..body.len() - 4].clone())
+}
+
+// Resolve the rotating block file only. Never import the external allowlist.
+@derive(std.Json)
+priv struct BlockFile { name: str, raw_url: str, lines: u64, size: u64 }
+@derive(std.Json)
+priv struct BlockManifest { blocklist: BlockFile }
+
+priv fn block_file(raw: str, minimum: u64) -> Option<BlockFile> {
+    if raw.len() > 65536 { return .None }
+    let .Ok(meta) = try std.json.decode<BlockManifest>(raw) else { return .None }
+    let f = meta.blocklist
+    let prefix = "https://raw.githubusercontent.com/Bon-Appetit/porn-domains/"
+    let name = f.name
+    if f.size == 0 || f.size >= MAX_FEED || f.lines < minimum || f.lines > f.size ||
+        !name.starts_with("block.") || !name.ends_with(".txt") || name.len() > 96 ||
+        !f.raw_url.starts_with(prefix) || f.raw_url.len() != prefix.len() + 41 + name.len() ||
+        !f.raw_url.ends_with("/$name") { return .None }
+    for i in prefix.len()..prefix.len() + 40 {
+        let ch = f.raw_url.byte(i)
+        if !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') { return .None }
+    }
+    for i in 6..name.len() - 4 {
+        let ch = name.byte(i)
+        if ch != '.' && !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') { return .None }
+    }
+    .Some(f)
+}
+
+priv fn verified_block_data(file: BlockFile, data: str) -> Option<str> {
+    if data.len() != file.size { return .None }
+    let pos: u64 = 0
+    let rows: u64 = 0
+    while pos < data.len() {
+        let start = pos
+        let end = std.bytes.next_line(data, mut pos)
+        if end > start && data.byte(start) != '#' && data.byte(start) != '!' { rows += 1 }
+    }
+    if rows != file.lines { return .None }
+    let text = data.clone()
+    if !text.ends_with("\n") { text.push("\n") }
+    .Some(text)
+}
+
+priv fn download_list(feed: Feed, win: str) -> Option<str> needs { std.sys.Process } {
+    let raw = fetch_feed(feed, win)?
+    if feed.name != "bon-appetit" { return .Some(raw) }
+    let f = block_file(raw, feed.minimum)?
+    let body = fetch_feed(Feed { name: feed.name.clone(), url: f.raw_url.clone(), minimum: feed.minimum }, win)?
+    verified_block_data(f, body)
 }
 
 // The DERP map is JSON. Keep only its "IPv4"/"IPv6" relay addresses, one per line.
@@ -150,9 +203,19 @@ pub fn read_lists(root: str) -> Option<Lists> needs { std.sys.Fs } {
     let lists = Lists {}
     for feed in configured_feeds(root) {
         if feed.name.starts_with("custom-") && cached_feed(root, feed).is_none() { continue }
-        if feed.name == "tailscale-derp" {
+        if feed.name == "bon-appetit" {
+            // Optional source. Never activate a partial download or make
+            // an existing installation depend on a new feed to start.
+            let extra = Rules {}
+            if load_feed(mut extra, root, feed) {
+                for item in extra.domains { lists.rules.domains.push(item.clone()) }
+            }
+        } else if feed.name == "tailscale-derp" {
             // Optional: an allow-list must never stop the engine from starting.
-            let _ = load_feed(mut lists.derp, root, feed)
+            if load_feed(mut lists.derp, root, feed) {
+                let text = std.sys.Fs.read_text(feed_path(root, feed)) ?? ""
+                for line in text.lines() { lists.derp4.push_bytes(ip4_bytes(line.trim())) }
+            }
         } else if feed.name == "hagezi-doh" {
             if !load_feed(mut lists.doh, root, feed) { return .None }
         } else if !load_feed(mut lists.rules, root, feed) {
@@ -202,7 +265,7 @@ pub fn update_lists(root: str, force: bool, win: str) -> bool
         let info = cached_feed(root, feed) ?? FeedStatus { name: feed.name.clone(), url: feed.url.clone() }
         if force || !fresh_feed(info, now.to_u64()) {
             attempted = true
-            if fetch_feed(feed, win) is .Some(raw) {
+            if download_list(feed, win) is .Some(raw) {
                 let body = if feed.name == "tailscale-derp" { derp_ips(raw) } else { raw }
                 if save_feed(root, feed, body, info.count, now.to_u64()) is .Some(updated) {
                     info = updated

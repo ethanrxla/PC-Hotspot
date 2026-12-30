@@ -12,6 +12,7 @@ priv extern service Divert {
     fn queued_reply(mut packet: [u8], index: u32) -> i32 = "pc_queued_reply"
     fn wg_config(mut slot: u64, data: [u8], mut info: [u8]) -> u32 = "pc_wg_config"
     fn wg_packet(slot: u64, mut data: [u8], send: i32) -> u32 = "pc_wg_packet"
+    fn guard(clients: [u8], exempt: [u8]) -> u32 = "pc_guard"
     fn rss() -> u64 = "pc_rss"
     fn pid() -> u32 = "pc_pid"
     fn watch() -> i32 = "pc_watch"
