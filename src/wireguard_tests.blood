@@ -49,7 +49,7 @@ test "WireGuard keeps filtering before encryption and Tailscale direct" {
     let v6 = rt_packet("2001:db8::1", 53, 17)
     v6.key.src = "2001:db8::2"
     assert route_classify(v6, d, route, lists) is .Stop(_)
-    for p in [rt_packet("100.64.0.1", 443, 6), rt_packet("198.51.100.1", 41641, 17)] {
+    for p in [rt_packet("100.64.0.1", 443, 6), rt_packet("199.38.181.104", 3478, 17)] {
         assert route_classify(p, d, route, lists) is .Pass
         assert !wg_steer(route, p, lists)
     }

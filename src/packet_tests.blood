@@ -38,7 +38,7 @@ test "Tailscale passes even when VPN blocking or strict mode would stop it" {
     assert classify(ts_packet("100.127.1.2", 443, 17), strict, r, Rules {}) is .Pass
     assert classify(ts_packet("192.200.0.103", 443, 6), strict, r, Rules {}) is .Pass
     assert classify(ts_packet("fd7a:115c:a1e0::1", 443, 6), strict, r, Rules {}) is .Pass
-    assert classify(ts_packet("198.51.100.4", 41641, 17), strict, r, Rules {}) is .Pass
+    assert classify(ts_packet("198.51.100.4", 41641, 17), strict, r, Rules {}) is .Stop(_)
     assert classify(ts_packet("100.128.0.1", 80, 6), strict, r, Rules {}) is .Stop(_)
     assert classify(ts_packet("100.63.0.1", 80, 6), strict, r, Rules {}) is .Stop(_)
     assert classify(ts_packet("198.51.100.4", 443, 6), strict, r, Rules {}) is .Stop(s) && s == "x4b-vpn"

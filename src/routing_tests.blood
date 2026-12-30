@@ -24,8 +24,8 @@ test "a device without a route reaches only DNS, DHCP, Tailscale and the sign-in
     assert route_classify(rt_packet("100.101.102.103", 443, 6), d, "portal", lists) is .Pass
     assert route_classify(rt_packet("199.38.181.104", 443, 6), d, "portal", lists) is .Pass
     assert route_classify(rt_packet("2607:f740:f::bc", 443, 6), d, "portal", lists) is .Pass
-    assert route_classify(rt_packet("198.51.100.1", 41641, 17), d, "portal", lists) is .Pass
-    assert route_classify(rt_packet("198.51.100.1", 3478, 17), d, "portal", lists) is .Pass
+    assert route_classify(rt_packet("198.51.100.1", 41641, 17), d, "portal", lists) is .Stop(_)
+    assert route_classify(rt_packet("198.51.100.1", 3478, 17), d, "portal", lists) is .Stop(_)
     assert route_classify(rt_packet("199.38.181.104", 443, 6), d, "normal", lists) is .Pass
     // Never the admin API, even for a device with filtering off.
     assert route_classify(rt_packet("192.168.137.1", 9090, 6), DevicePolicy { mode: "off" }, "normal", lists) is .Stop(s) && s == "control"
@@ -175,4 +175,17 @@ test "unresolved leases never inherit Direct or direct DNS" {
         assert route_classify(rt_packet(GATEWAY_IP, 80, 6), DevicePolicy {}, r, Lists {}) is .Portal
     }
     assert wg_device_route(e, identity([c], p.key.src), p) == "tor"
+}
+
+test "UDP ports alone never identify a Tailscale peer" {
+    let lists = rt_lists()
+    for route in ["normal", "portal", "unresolved", "tor", "wg:lab"] {
+        for port in [53u16, 443, 3478, 41641, 51820] {
+            let p = rt_packet("203.0.113.5", port, 17)
+            p.key.sport = 41641
+            assert !(route_classify(p, DevicePolicy { mode: "strict" }, route, lists) is .Pass)
+            assert wg_steer(route, p, lists) == route.starts_with("wg:")
+        }
+        assert route_classify(rt_packet("199.38.181.104", 3478, 17), DevicePolicy {}, route, lists) is .Pass
+    }
 }

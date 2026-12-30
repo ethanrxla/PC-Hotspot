@@ -40,7 +40,7 @@ priv fn wg_dhcp(p: Packet) -> bool {
 }
 
 priv fn wg_steer(route: str, p: Packet, lists: Lists) -> bool {
-    route.starts_with("wg:") && !tailscale(p) && !wg_dhcp(p) && ip_rule(lists.derp, p.key.dst).is_empty()
+    route.starts_with("wg:") && !ts_service(p, lists) && !wg_dhcp(p)
 }
 
 priv fn wg_reason(route: str, options: RouteOptions) -> str {
