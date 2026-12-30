@@ -205,3 +205,8 @@ test "portal tickets expire and disappear with their lease" {
     prune_tickets(mut t, [], 4)
     assert t.is_empty()
 }
+
+test "portal console categories never reflect queries or unknown verbs" {
+    assert portal_category(rt_request("GET /portal?secret HTTP/1.1\r\n")) == "GET page"
+    assert portal_category(rt_request("PRIVATE /private HTTP/1.1\r\n")) == "other probe"
+}

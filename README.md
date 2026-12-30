@@ -1,6 +1,6 @@
 # PC-Hotspot for Windows
 
-PC-Hotspot monitors devices connected to Windows Mobile Hotspot. Tell users before they join. The engine records device identifiers, DNS names, visible TLS server names, decisions and matching rules locally in the administrator-only ProgramData directory. Logs rotate after seven days by default. Allowed DNS queries use Cloudflare Families on Direct and the portal. Tor clients use Tor's resolver. No request logs are uploaded.
+PC-Hotspot monitors devices connected to Windows Mobile Hotspot. Tell users before they join. The engine records device identifiers, DNS names, visible TLS server names, decisions and matching rules locally in the administrator-only ProgramData directory. Logs expire after seven days by default. Each daily file resets at 8 MiB. The dashboard reads at most the last 128 KiB per day and shows up to 200 records. Failed request writes increment log_errors without changing filtering. If critical state or heartbeat writes fail, the engine stops sharing. Allowed DNS queries use Cloudflare Families on Direct and the portal. Tor clients use Tor's resolver. No request logs are uploaded.
 
 ## Build
 
@@ -8,7 +8,7 @@ Use 64-bit Windows 11, a Mobile Hotspot capable Wi-Fi adapter, Ethernet uplink, 
 
 ```powershell
 git clone -b ui/text-selection https://github.com/ethanrxla/blood D:\agent-wt\blood-select
-git -C D:\agent-wt\blood-select checkout <rev from dashboard/package.blood>
+git -C D:\agent-wt\blood-select checkout b839be26fd1b08fb548c30110f6b8011c8b02d76
 ```
 
 ```powershell
@@ -40,7 +40,7 @@ The dependency script verifies the official WinDivert 2.2.2-A archive and extrac
 
 ## First run
 
-Use an elevated 64-bit Windows PowerShell in the checkout root. Turn off Mobile Hotspot first. Set a network name of up to 32 UTF-8 bytes and an 8–63 character printable ASCII password. Use the private prompt below before starting the engine. Windows DPAPI protects the saved credentials for SYSTEM and the folder ACL restricts access.
+Use an elevated 64-bit Windows PowerShell in the checkout root. Start with Mobile Hotspot off and no clients connected. The watchdog attempts to start sharing only after the capture queues are guarded. Windows ICS initialization can fail with WinDivert loaded. If it fails, verify sharing is off and inspect the watchdog status before retrying. Do not enable unguarded sharing to work around this. Adoption of an already running hotspot cannot protect traffic before capture starts. Set a network name of up to 32 UTF-8 bytes and an 8–63 character printable ASCII password. Use the private prompt below before starting the engine. Windows DPAPI protects the saved credentials for SYSTEM and the folder ACL restricts access.
 
 ```powershell
 $OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -52,7 +52,7 @@ try {
 .\build\pc-hotspot.exe run
 ```
 
-Wait for the first feed download. From another elevated window run `build\dashboard.exe` or open [the loopback dashboard](http://127.0.0.1:9090/). Enter the current contents of `%ProgramData%\PC-Hotspot\admin.token` in the browser. Keep this bearer token private. The first upgrade rotates any token previously used in cookies. The browser remembers a separate credential in local storage for this exact origin. Clear site data to forget this browser. Delete `browser.token` alongside `admin.token` to revoke remembered sessions immediately, then restart to rotate both credentials. Use `/?demo` for synthetic data. Apply & Restart Hotspot in Network Settings saves the credentials and asks the watchdog to stop and start sharing.
+Wait for the first feed download. From another elevated window run `build\dashboard.exe` or open [the loopback dashboard](http://127.0.0.1:9090/). Enter the current contents of `%ProgramData%\PC-Hotspot\admin.token` in the browser. Keep this bearer token private. The first upgrade rotates any token previously used in cookies. The browser remembers a separate credential in local storage for this exact origin. Clear site data to forget this browser. Delete `browser.token` from the same directory as `admin.token` to revoke remembered sessions immediately, then restart to rotate both credentials. Use `/?demo` for synthetic data. Apply & Restart Hotspot in Network Settings saves the credentials and asks the watchdog to stop and start sharing.
 
 For unattended startup, stop the manual instance, verify sharing has stopped and run the following from a trusted build.
 
@@ -75,7 +75,7 @@ Windows Mobile Hotspot does not report per-device signal or download bytes, and 
 
 Run `.\scripts\fetch-deps.ps1 -Tor` from the checkout before installing. Keep the verified `build\tor` directory beside the engine, including the licence files. The installer stages it when present. The engine owns the child in a kill-on-close Windows job and stores its state under `%ProgramData%\PC-Hotspot\tor`. Loopback ports 39050 (SOCKS) and 39053 (DNS) must be free. The dashboard and portal show bootstrap progress. A saved Tor route stays blocked during restart.
 
-Only the selected client's IPv4 TCP and filtered DNS A lookups use Tor. Other DNS types return no data. Client DNS uses authenticated SOCKS RESOLVE so the device's circuit isolation also covers DNS. Direct Tailscale and DERP exceptions still apply, as do local DHCP and the gateway page. Other UDP and IPv6 are blocked. Local filtering and request logs still apply. This does not give a browser Tor Browser's fingerprint protection.
+Only the selected client's IPv4 TCP and filtered DNS A lookups use Tor. Other DNS types return no data. Client DNS uses authenticated SOCKS RESOLVE so the device's circuit isolation also covers DNS. Tailnet ranges, Tailscale services and listed DERP relay exceptions still apply. Public peer UDP follows route policy and may require relay fallback on restricted routes. These exceptions remain available before sign-in, as do local DHCP and the gateway page. Other UDP and IPv6 are blocked. Local filtering and request logs still apply. This does not give a browser Tor Browser's fingerprint protection.
 
 The engine terminates TCP in the packet path without a proxy listener on the hotspot interface. It limits the pool to 512 flows and each direction to 65,535 queued bytes per flow. Gaps prompt a cumulative ACK and the sender retransmits. The browser dashboard's Tor check queries check.torproject.org through SOCKS. Verify the phone independently after choosing Tor.
 

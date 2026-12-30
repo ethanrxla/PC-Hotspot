@@ -55,7 +55,7 @@ function Invoke-HotspotWatchdog($Engine, $Manager, [string]$Path) {
     $reason = 'Hotspot initialization failed'
     try {
         # Keep a hotspot that is already on: Windows sets up its internet sharing
-        # when sharing starts, and that setup fails once the packet driver is loaded.
+        # when sharing starts. Cold startup can fail after driver load. Fail closed.
         $adopt = $Manager.TetheringOperationalState -eq 'On'
         if (!$adopt) { Stop-MobileHotspot $Manager }
         Write-HotspotJson $devices @()

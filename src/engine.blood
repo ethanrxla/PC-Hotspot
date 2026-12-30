@@ -85,8 +85,19 @@ priv fn send_and_close(wire: [u8], p: Packet, ack: u32, data: [u8]) -> bool need
 }
 
 // Milliseconds for each sign-in connection and request, on the engine's own console only.
-priv fn portal_time(what: str, p: Packet) needs { std.sys.Clock, std.sys.Stdio } {
-    std.sys.Stdio.eprintln("portal ${std.sys.Clock.now() / 1_000_000} ${p.key.src}:${p.key.sport} > ${p.key.dst} $what")
+priv fn portal_category(request: [u8]) -> str {
+    let line = std.text.from_utf8_slice(request[..std.bytes.find_byte(request, 0, request.len(), 13)]) ?? return "other"
+    let parts = line.split(" ")
+    if parts.len() != 3 { return "other" }
+    let method = match parts[0] { "GET" => "GET", "POST" => "POST", "HEAD" => "HEAD", _ => "other" }
+    let target = parts[1]
+    let path = target[..std.bytes.find_byte(target, 0, target.len(), '?')].clone()
+    let kind = match path { "/" | "/portal" => "page", "/portal/choose" => "choice", _ => "probe" }
+    "$method $kind"
+}
+
+priv fn portal_time(what: str) needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("portal ${std.sys.Clock.now() / 1_000_000} $what")
 }
 
 // The sign-in page. A choice is saved for the MAC that sent these packets only.
@@ -100,8 +111,7 @@ priv fn answer_portal(root: str, mut e: Engine, mac: str, route: str, p: Packet,
     }
     let view = PortalView { nonce: nonce.clone(), mac: mac.clone(), ssid: e.ssid.clone(), route: route.clone(), options: e.options.clone() }
     let out = portal_http(request, view)
-    let line = request[..std.bytes.find_byte(request, 0, request.len(), 13)]
-    portal_time(std.text.from_utf8_slice(line) ?? "?", p)
+    portal_time(portal_category(request))
     if !out.choice.is_empty() {
         for i in 0..e.tickets.len() {
             if e.tickets[i].value == nonce {
@@ -179,7 +189,7 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
         Stream { key: p.key.clone(), mac: mac.clone(), index, layer, seen: now, next: advance(p.seq, 1), portal }
     }
     if syn {
-        if portal { portal_time("open", p) }
+        if portal { portal_time("open") }
         s.allowed = false
         s.data.clear()
         s.held.clear()
