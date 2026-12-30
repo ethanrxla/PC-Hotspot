@@ -108,3 +108,27 @@ test "bounded log tail skips partial lines and write failures preserve filtering
         assert stats.blocked == 1 && stats.log_errors == 1
     }
 }
+
+test "portal save preserves a newer dashboard policy on a different device" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let e = Engine {}
+        let other = "02:00:00:00:00:02"
+        let profiles: Vec<Profile> = []
+        assert apply_change(mut profiles, "mode", Change { mac: other.clone(), value: "strict" })
+        store_json("profiles.json", profiles)?
+        assert save_choice(".", mut e, "02:00:00:00:00:01", "normal")
+        let back = profiles_at(".") ?? []
+        assert back.len() == 2 && profile_for(back, other).mode == "strict"
+    }
+}
+
+test "full daily log starts a bounded segment with the latest event" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = "xxxxxxxx"
+        for _ in 0..20 { data = "$data$data" }
+        std.sys.Fs.write_atomic("requests-0.jsonl", data)?
+        append_event(".", Event { ts: 1, mac: "", ip: "", kind: "dns", name: "example.test", blocked: false, rule: "" })?
+        let text = std.sys.Fs.read_text("requests-0.jsonl")?
+        assert text.len() < 8192 && text.contains("example.test")
+    }
+}
