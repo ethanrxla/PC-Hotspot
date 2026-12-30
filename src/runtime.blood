@@ -40,6 +40,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 if snapshots.try_recv() is .Ok(snapshot) { lists = snapshot }
                 e.profiles = profiles_at(root) ?? return false
                 e.clients = read_json<Vec<Client>>("$root/devices.json", [])
+                prune_tickets(mut e.tickets, e.clients, now)
                 let settings = routing_settings(root)
                 e.new_devices = settings.new_devices.clone()
                 tor_supervise(mut e.tor, root, now)

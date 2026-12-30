@@ -85,7 +85,7 @@ priv fn rt_request(text: str) -> Vec<u8> { std.bytes.of_str(text) }
 priv fn rt_text(bytes: Vec<u8>) -> str { std.text.from_utf8(bytes) ?? "" }
 
 test "captive checks on any host redirect to the sign-in page" {
-    let view = PortalView { mac: "02:00:00:00:00:ab" }
+    let view = PortalView { nonce: "x", mac: "02:00:00:00:00:ab" }
     for probe in [
         "GET /hotspot-detect.html HTTP/1.0\r\nHost: captive.apple.com\r\n\r\n",
         "GET /library/test/success.html HTTP/1.1\r\nHost: www.apple.com\r\n\r\n",
@@ -102,21 +102,21 @@ test "captive checks on any host redirect to the sign-in page" {
 }
 
 test "the sign-in page lists Direct, WireGuard and Tor and saves only available choices" {
-    let view = PortalView { mac: "02:00:00:00:00:ab", ssid: "<lab>" }
+    let view = PortalView { nonce: "x", mac: "02:00:00:00:00:ab", ssid: "<lab>" }
     let page = rt_text(portal_http(rt_request("GET /portal HTTP/1.1\r\nHost: 192.168.137.1\r\n\r\n"), view).response)
     assert page.starts_with("HTTP/1.1 200 OK") && page.contains("Direct") && page.contains("Tor") && page.contains("&lt;lab&gt;")
     assert page.contains("Add a WireGuard profile") && page.contains("value=\"tor\" disabled")
-    let choose = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 11\r\n\r\nmode=normal"
+    let choose = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 19\r\n\r\nmode=normal&nonce=x"
     assert http_complete(rt_request(choose)) && !http_complete(rt_request(choose[..choose.len() - 1]))
     let out = portal_http(rt_request(choose), view)
     assert out.choice == "normal" && rt_text(out.response).contains("Connected")
     // Unavailable or unknown routes are refused, and nothing is saved without a MAC.
-    let tor = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 8\r\n\r\nmode=tor"
+    let tor = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 16\r\n\r\nmode=tor&nonce=x"
     assert portal_http(rt_request(tor), view).choice.is_empty()
     view.options.tor = true
     assert portal_http(rt_request(tor), view).choice == "tor"
     assert portal_http(rt_request(choose), PortalView { mac: "" }).choice.is_empty()
-    let wg = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1:80\r\nContent-Length: 14\r\n\r\nmode=wg%3Ahome"
+    let wg = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1:80\r\nContent-Length: 22\r\n\r\nmode=wg%3Ahome&nonce=x"
     view.options.wg = [WgProfile { name: "home" }]
     assert portal_http(rt_request(wg), view).choice.is_empty()
     view.options.wg_ready = true
@@ -188,4 +188,20 @@ test "UDP ports alone never identify a Tailscale peer" {
         }
         assert route_classify(rt_packet("199.38.181.104", 3478, 17), DevicePolicy {}, route, lists) is .Pass
     }
+}
+
+test "portal refuses missing token and foreign origin" {
+    let v = PortalView { nonce: "x", mac: "02:00:00:00:00:01" }
+    let start = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\n"
+    assert portal_http(rt_request("$start\r\nmode=normal"), v).choice.is_empty()
+    assert portal_http(rt_request("${start}Origin: https://foreign.test\r\n\r\nmode=normal&nonce=x"), v).choice.is_empty()
+}
+
+test "portal tickets expire and disappear with their lease" {
+    let t = [Ticket { mac: "a", ip: "b", value: "x", until: 5 }]
+    assert ticket_for(t, "a", "b", 4) == "x"
+    assert ticket_for(t, "a", "c", 4).is_empty()
+    assert ticket_for(t, "a", "b", 5).is_empty()
+    prune_tickets(mut t, [], 4)
+    assert t.is_empty()
 }

@@ -26,12 +26,12 @@ test "WireGuard locations connect on demand and the default comes first" {
     let options = RouteOptions { wg_ready: true }
     for i in 0..150 { options.wg.push(WgProfile { name: "XX-Some-Long-Location-$i", ready: i == 0, idle: i != 0 }) }
     assert canonical_route("vpn", options) == "wg:XX-Some-Long-Location-0"
-    let view = PortalView { mac: "02:00:00:00:00:01", options }
+    let view = PortalView { nonce: "x", mac: "02:00:00:00:00:01", options }
     // The page is sent in one burst, so it has to fit an ordinary receive window.
     assert portal_http(rt_request("GET /portal HTTP/1.1\r\nHost: 192.168.137.1\r\n\r\n"), view).response.len() < 32768
-    let pick = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 39\r\n\r\nmode=vpn&place=XX-Some-Long-Location-77"
+    let pick = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 47\r\n\r\nmode=vpn&place=XX-Some-Long-Location-77&nonce=x"
     assert portal_http(rt_request(pick), view).choice == "wg:XX-Some-Long-Location-77"
-    let direct = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 42\r\n\r\nmode=normal&place=XX-Some-Long-Location-77"
+    let direct = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 50\r\n\r\nmode=normal&place=XX-Some-Long-Location-77&nonce=x"
     assert portal_http(rt_request(direct), view).choice == "normal"
 }
 

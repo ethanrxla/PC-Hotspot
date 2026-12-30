@@ -1,6 +1,7 @@
 namespace hotspot
 
 priv struct Engine {
+    tickets: Vec<Ticket> = []
     tor: Tor = Tor {}
     alternate: bool = false
     wg: Vec<WgTunnel> = []
@@ -90,12 +91,24 @@ priv fn portal_time(what: str, p: Packet) needs { std.sys.Clock, std.sys.Stdio }
 
 // The sign-in page. A choice is saved for the MAC that sent these packets only.
 priv fn answer_portal(root: str, mut e: Engine, mac: str, route: str, p: Packet, wire: [u8], request: [u8], ack: u32) -> bool
-    needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let view = PortalView { mac: mac.clone(), ssid: e.ssid.clone(), route: route.clone(), options: e.options.clone() }
+    needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let now = seconds()
+    let nonce = ticket_for(e.tickets, mac, p.key.src, now)
+    if nonce.is_empty() && !mac.is_empty() && e.tickets.len() < 256 {
+        nonce = std.enc.hex_str(std.sys.Random.bytes(24) ?? return false)
+        e.tickets.push(Ticket { mac: mac.clone(), ip: p.key.src.clone(), value: nonce.clone(), until: now + 180 })
+    }
+    let view = PortalView { nonce: nonce.clone(), mac: mac.clone(), ssid: e.ssid.clone(), route: route.clone(), options: e.options.clone() }
     let out = portal_http(request, view)
     let line = request[..std.bytes.find_byte(request, 0, request.len(), 13)]
     portal_time(std.text.from_utf8_slice(line) ?? "?", p)
     if !out.choice.is_empty() {
+        for i in 0..e.tickets.len() {
+            if e.tickets[i].value == nonce {
+                let _ = e.tickets.swap_remove(i) ?? return false
+                break
+            }
+        }
         let profiles = profiles_at(root) ?? e.profiles.clone()
         if set_route(mut profiles, mac, out.choice) {
             store_json("$root/profiles.json", profiles)?
