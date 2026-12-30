@@ -268,6 +268,8 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
             _ => {
                 let command = match req.route_id { 6 => "mode", 7 => "allow", 14 => "alias", 32 => "block_vpn", _ => "deny" }
                 let input = req.json<Change>() ?? return http.Response.json(400, "expected mac and value")
+                let guard = std.sys.Fs.lock_path_within("$root/profiles.json", std.time.millis(250)) ?? return http.Response.json(503, "profiles busy")
+                defer std.sys.Fs.Lock.release(move guard)
                 let .Some(profiles) = profiles_at(root) else { return http.Response.json(500, "cannot read profiles") }
                 if !apply_change(mut profiles, command, input) { return http.Response.json(400, "invalid policy") }
                 store_json("$root/profiles.json", profiles) ?? return http.Response.json(500, "cannot save profiles")

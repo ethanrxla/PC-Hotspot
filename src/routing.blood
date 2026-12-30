@@ -393,6 +393,8 @@ priv fn routing_request(mut req: http.Request, root: str, win: str) -> http.Resp
                 let why = if route == "tor" { options.tor_note.clone() } else { wg_reason(route, options) }
                 return http.Response.json(409, why)
             }
+            let guard = std.sys.Fs.lock_path_within("$root/profiles.json", std.time.millis(250)) ?? return http.Response.json(503, "profiles busy")
+            defer std.sys.Fs.Lock.release(move guard)
             let .Some(profiles) = profiles_at(root) else { return http.Response.json(500, "cannot read profiles") }
             if !set_route(mut profiles, input.mac, route) { return http.Response.json(400, "invalid device") }
             store_json("$root/profiles.json", profiles) ?? return http.Response.json(500, "cannot save profiles")

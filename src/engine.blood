@@ -109,12 +109,10 @@ priv fn answer_portal(root: str, mut e: Engine, mac: str, route: str, p: Packet,
                 break
             }
         }
-        let profiles = profiles_at(root) ?? e.profiles.clone()
-        if set_route(mut profiles, mac, out.choice) {
-            store_json("$root/profiles.json", profiles)?
-            e.profiles = profiles
-            record(root, mut e.counters, mac, p, "portal", out.choice, Decision { rule: "route" })?
+        if !save_choice(root, mut e, mac, out.choice) {
+            return send_and_close(wire, p, ack, http_response("503 Service Unavailable", "", page_wait()))
         }
+        record(root, mut e.counters, mac, p, "portal", out.choice, Decision { rule: "route" })?
     }
     send_and_close(wire, p, ack, out.response)
 }
@@ -215,5 +213,15 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
         }
     }
     if p.flags & 1 == 0 { e.streams.push(move s) }
+    true
+}
+
+priv fn save_choice(root: str, mut e: Engine, mac: str, choice: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let guard = std.sys.Fs.lock_path_within("$root/profiles.json", std.time.millis(250)) ?? return false
+    defer std.sys.Fs.Lock.release(move guard)
+    let profiles = profiles_at(root) ?? return false
+    if !set_route(mut profiles, mac, choice) { return false }
+    store_json("$root/profiles.json", profiles) ?? return false
+    e.profiles = profiles
     true
 }

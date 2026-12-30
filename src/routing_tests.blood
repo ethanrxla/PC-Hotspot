@@ -198,7 +198,7 @@ test "portal refuses missing token and foreign origin" {
 }
 
 test "portal tickets expire and disappear with their lease" {
-    let t = [Ticket { mac: "a", ip: "b", value: "x", until: 5 }]
+    let t: Vec<Ticket> = [Ticket { mac: "a", ip: "b", value: "x", until: 5 }]
     assert ticket_for(t, "a", "b", 4) == "x"
     assert ticket_for(t, "a", "c", 4).is_empty()
     assert ticket_for(t, "a", "b", 5).is_empty()

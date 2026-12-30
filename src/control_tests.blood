@@ -86,3 +86,12 @@ test "dashboard snapshot carries AP details and traffic" {
     })
     assert raw.contains("\"band\":\"2.4 GHz\"") && raw.contains("\"samples\":[{\"ts\":1,\"rx\":7,\"tx\":3}]")
 }
+
+test "portal save refuses unreadable profiles instead of restoring stale state" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let e = Engine {}
+        std.sys.Fs.write_atomic("profiles.json", "broken")?
+        assert !save_choice(".", mut e, "02:00:00:00:00:01", "normal")
+        assert std.sys.Fs.read_text("profiles.json")? == "broken"
+    }
+}
