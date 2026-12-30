@@ -169,6 +169,13 @@ priv fn ticket_for(tickets: Vec<Ticket>, mac: str, ip: str, now: u64) -> str {
     ""
 }
 
+priv fn consume_ticket(mut tickets: Vec<Ticket>, nonce: str) -> bool {
+    for i in 0..tickets.len() {
+        if tickets[i].value == nonce { return (try tickets.swap_remove(i)).is_ok() }
+    }
+    false
+}
+
 priv fn prune_tickets(mut tickets: Vec<Ticket>, clients: Vec<Client>, now: u64) {
     let i = tickets.len()
     while i > 0 {

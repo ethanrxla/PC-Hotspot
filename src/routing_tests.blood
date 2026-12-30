@@ -202,6 +202,9 @@ test "portal tickets expire and disappear with their lease" {
     assert ticket_for(t, "a", "b", 4) == "x"
     assert ticket_for(t, "a", "c", 4).is_empty()
     assert ticket_for(t, "a", "b", 5).is_empty()
+    let issued = t.clone()
+    assert consume_ticket(mut issued, "x")
+    assert !consume_ticket(mut issued, "x")
     prune_tickets(mut t, [], 4)
     assert t.is_empty()
 }
