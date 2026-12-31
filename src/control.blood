@@ -224,6 +224,8 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
         b.add(.Get, "/api/routing/default", 18)?
         b.add(.Post, "/api/routing/default", 19)?
         b.add(.Get, "/api/route/tor-check", 30)?
+        b.add(.Get, "/api/firewall", 35)?
+        b.add(.Post, "/api/firewall", 36)?
         b.add(.Get, "/api/spectrum", 33)?
         b.add(.Post, "/api/spectrum/scan", 34)?
         b.add(.Post, "/api/portal/choose", 31)?
@@ -262,6 +264,8 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
         if http.unmatched_response(req) is .Some(r) { return r }
         match req.route_id {
             9 => http.Response.json(200, dashboard(root)).with_header("Cache-Control", "no-store")
+            35 => http.Response.json(200, firewall_view(root)).with_header("Cache-Control", "no-store")
+            36 => save_firewall(root, req.json<Firewall>() ?? return http.Response.json(400, "Invalid firewall"))
             33 => http.Response.json(200, read_json("$root/spectrum.json", Spectrum {})).with_header("Cache-Control", "no-store")
             34 => {
                 std.sys.Fs.write_atomic("$root/scan", "1") ?? return http.Response.json(500, "cannot queue scan")

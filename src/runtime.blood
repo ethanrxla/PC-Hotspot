@@ -52,6 +52,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 if tick == 0 || e.counters.day != now / 86400 { rotate(root, now / 86400)? }
                 if e.counters.day != now / 86400 { e.counters = Counters { day: now / 86400 } }
                 e.alternate = preferences(root).alternate
+                refresh_firewall(root, mut e, tick == 0)
                 tick = now
                 e.quic_errors = 0
                 expire(mut e.streams, now)
@@ -64,6 +65,8 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 wg_refresh(root, mut e.wg, e.profiles, settings.vpn, now)?
                 e.options = route_options(root)
                 wg_guard(mut e, lists)
+                e.score.updated = now
+                let _ = try store_json("$root/score.json", e.score)
                 e.ssid = read_json("$root/status.json", Status {}).ssid
                 traffic_tick(mut e.traffic, read_json("$root/status.json", Status {}), e.clients, now)
                 store_json("$root/counters.json", e.counters)?
