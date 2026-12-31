@@ -9,7 +9,7 @@ test "WireGuard selection is per peer and an unavailable saved peer stays isolat
     assert !route_available("wg:down", options)
     assert !route_available("wg:missing", options)
     let missing = Engine { new_devices: "vpn" }
-    assert wg_device_route(missing, "", rt_packet("192.0.2.1", 53, 17)) == "wg:"
+    assert wg_device_route(missing, "02:00:00:00:00:01", rt_packet("192.0.2.1", 53, 17)) == "wg:"
     let route = effective_route("wg:missing", "normal", options)
     assert wg_steer(route, rt_packet("198.51.100.1", 80, 6), Lists {})
     assert !wg_steer("normal", rt_packet("198.51.100.1", 80, 6), Lists {})
@@ -26,12 +26,12 @@ test "WireGuard locations connect on demand and the default comes first" {
     let options = RouteOptions { wg_ready: true }
     for i in 0..150 { options.wg.push(WgProfile { name: "XX-Some-Long-Location-$i", ready: i == 0, idle: i != 0 }) }
     assert canonical_route("vpn", options) == "wg:XX-Some-Long-Location-0"
-    let view = PortalView { mac: "02:00:00:00:00:01", options }
+    let view = PortalView { nonce: "x", mac: "02:00:00:00:00:01", options }
     // The page is sent in one burst, so it has to fit an ordinary receive window.
     assert portal_http(rt_request("GET /portal HTTP/1.1\r\nHost: 192.168.137.1\r\n\r\n"), view).response.len() < 32768
-    let pick = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 39\r\n\r\nmode=vpn&place=XX-Some-Long-Location-77"
+    let pick = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 47\r\n\r\nmode=vpn&place=XX-Some-Long-Location-77&nonce=x"
     assert portal_http(rt_request(pick), view).choice == "wg:XX-Some-Long-Location-77"
-    let direct = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 42\r\n\r\nmode=normal&place=XX-Some-Long-Location-77"
+    let direct = "POST /portal/choose HTTP/1.1\r\nHost: 192.168.137.1\r\nContent-Length: 50\r\n\r\nmode=normal&place=XX-Some-Long-Location-77&nonce=x"
     assert portal_http(rt_request(direct), view).choice == "normal"
 }
 
@@ -49,10 +49,14 @@ test "WireGuard keeps filtering before encryption and Tailscale direct" {
     let v6 = rt_packet("2001:db8::1", 53, 17)
     v6.key.src = "2001:db8::2"
     assert route_classify(v6, d, route, lists) is .Stop(_)
-    for p in [rt_packet("100.64.0.1", 443, 6), rt_packet("198.51.100.1", 41641, 17)] {
+    for p in [rt_packet("100.64.0.1", 443, 6), rt_packet("199.38.181.104", 3478, 17)] {
         assert route_classify(p, d, route, lists) is .Pass
         assert !wg_steer(route, p, lists)
     }
+    // A peer elsewhere on the internet is still reached, through the tunnel.
+    let peer = rt_packet("198.51.100.1", 41641, 17)
+    assert route_classify(peer, d, route, lists) is .Pass
+    assert wg_steer(route, peer, lists)
 }
 
 test "WireGuard NAT separates clients and clamps the SYN MSS" {
@@ -75,4 +79,30 @@ test "WireGuard NAT separates clients and clamps the SYN MSS" {
     assert read16(back, 22) == p.key.sport && std.bytes.load_u32_be(back, 16) == 1
     p.flags = 16
     assert wg_port(mut t, p, "new", 3, 3, .None) == 0
+}
+test "WireGuard carries pings and returns them to the device that asked" {
+    assert route_classify(rt_packet("198.51.100.1", 0, 1), DevicePolicy {}, "wg:lab", rt_lists()) is .Pass
+    assert route_classify(rt_packet("198.51.100.1", 0, 47), DevicePolicy {}, "wg:lab", rt_lists()) is .Stop(_)
+    let ping: Vec<u8> = [69,0,0,32,0,0,0,0,64,1,0,0,192,168,137,9,198,51,100,9,8,0,0,0,0,5,0,6,1,2,3,4]
+    let .Some(p) = packet(ping) else { assert false; return }
+    assert wg_echo(ping, p, 8) && !wg_echo(ping, p, 0)
+    p.key.sport = read16(ping, 24)
+    let t = WgTunnel { name: "lab" }
+    let id = wg_port(mut t, p, "one", 0xC0A88909, 1, .None)
+    assert id != 0 && wg_port(mut t, p, "two", 0xC0A8890A, 1, .None) != id
+    let pong: Vec<u8> = [69,0,0,32,0,0,0,0,64,1,0,0,198,51,100,9,10,14,0,2,0,0,0,0,0,0,0,6,1,2,3,4]
+    wg_put16(mut pong, 24, id)
+    let .Some(q) = packet(pong) else { assert false; return }
+    assert wg_echo(pong, q, 0)
+    q.key.port = id
+    assert !wg_return(t.flows[1], q, mut pong, t.mtu)
+    assert wg_return(t.flows[0], q, mut pong, t.mtu)
+    assert std.bytes.load_u32_be(pong, 16) == 0xC0A88909 && read16(pong, 24) == 5 && read16(pong, 26) == 6
+    pong[20] = 3
+    assert !wg_echo(pong, q, 0)
+}
+
+test "leak guard addresses are strict IPv4" {
+    assert ip4_bytes("192.168.137.100") == [192, 168, 137, 100]
+    for bad in ["", "1.2.3", "1.2.3.4.5", "1.2.3.256", "1.2.3.", "2001:db8::1", "a.b.c.d"] { assert ip4_bytes(bad).is_empty() }
 }

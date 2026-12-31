@@ -107,6 +107,7 @@ priv struct State {
     next_id: u64 = 1
     polling: bool = false
     reduced: bool = false
+    bar: Bar = Bar {}
 }
 
 priv enum Msg {
@@ -315,7 +316,7 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         }
         .Tick => {
             if s.demo { demo_step(mut s.data) }
-            else if s.online && !s.token.is_empty() && s.queue.is_empty() && s.sent.is_empty() { send(mut s, "GET", "dashboard", "") }
+            else { poll_dashboard(mut s) }
         }
     }
     if tick || !s.polling {
@@ -334,6 +335,10 @@ priv fn take(mut s: State) -> Option<Request> {
 }
 
 // status is the HTTP status, 0 when the request did not complete.
+priv fn poll_dashboard(mut s: State) {
+    if s.online && !s.demo && s.queue.is_empty() && s.sent.is_empty() { send(mut s, "GET", "dashboard", "") }
+}
+
 priv fn receive(mut s: State, id: u64, status: u32, body: str) {
     let path = ""
     let i: u64 = 0
@@ -419,6 +424,6 @@ priv fn boot(mut s: State, query: str) {
             }
         }
     }
-    // A browser that signed in before carries the engine's cookie: try it before asking.
+    // The browser bridge supplies a remembered session for this origin.
     if !s.demo && s.page == "Login" { send(mut s, "GET", "status", "") }
 }

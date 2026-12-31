@@ -26,6 +26,24 @@ test "every ported page renders with demo data and the sidebar navigates" {
     render(mut w, s)
 }
 
+test "scrollbar thumb tracks the page and a drag maps back to the same offset" {
+    let b = Bar { at: 0.0, most: 900.0, x: 1424.0, y: 0.0, h: 900.0 }
+    assert bar_shown(b) && bar_thumb_h(b) == 450.0 && bar_thumb_y(b) == 0.0
+    b.at = 900.0
+    assert bar_thumb_y(b) == 450.0
+    b.at = 450.0
+    b.grab = bar_press(b, 300.0)
+    assert b.grab == 75.0 && bar_offset(b, 300.0) == 450.0
+    assert bar_offset(b, -50.0) == 0.0 && bar_offset(b, 5000.0) == 900.0
+    b.at = 0.0
+    assert bar_press(b, 800.0) == 225.0
+    assert bar_over(b, 1430.0, 10.0) && !bar_over(b, 1400.0, 10.0)
+    b.most = 0.0
+    assert !bar_shown(b) && !bar_over(b, 1430.0, 10.0)
+    let long = Bar { most: 90000.0, h: 900.0 }
+    assert bar_thumb_h(long) == THUMB_MIN
+}
+
 test "query string picks the start page" {
     let s = State {}
     boot(mut s, "?demo&page=traffic")
@@ -158,4 +176,16 @@ test "throughput series, axis and WebGL2 mesh come from Blood" {
     assert fmt_rate(2048.0) == "2.0 KB/s" && fmt_bytes(1536) == "1.5 KB" && fmt_bytes(3865470566) == "3.60 GB"
     for k in 0..5 { assert glsl(k.to_u32()).starts_with("#version 300 es") }
     assert glsl(1).contains("u_time") && glsl(9).is_empty()
+}
+
+test "remembered login refreshes again on tick without typed token" {
+    let s = State {}
+    boot(mut s, "")
+    let .Some(probe) = take(mut s) else { assert false; return }
+    receive(mut s, probe.id, 200, "{}")
+    let .Some(first) = take(mut s) else { assert false; return }
+    receive(mut s, first.id, 200, std.json.encode(demo_data()))
+    let _ = on(mut s, .Tick, ui.Cmds.new<Msg>())
+    let .Some(next) = take(mut s) else { assert false; return }
+    assert next.path == "dashboard" && next.token.is_empty()
 }

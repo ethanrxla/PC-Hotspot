@@ -585,7 +585,7 @@ priv fn login_page(s: State, mut v: ui.View<Msg>) {
             txt(mut v, "name", "PC-Hotspot", 24.0, ui.FACE_BOLD, INK)
         }
         txt(mut v, "lab", "Lab Network admin", 13.5, ui.FACE_MEDIUM, MUTED)
-        lines(mut v, "hint", ["Enter the local administrator token from", "%ProgramData%\\PC-Hotspot\\admin.token.", "It changes each time the engine starts."], 13.0, MUTED)
+        lines(mut v, "hint", ["Enter the local administrator token from", "%ProgramData%\\PC-Hotspot\\admin.token.", "This browser remembers your sign-in."], 13.0, MUTED)
         v.spacer("g", .Fill, .Fixed(4.0))
         v.row("token", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             let fs = field_style(mut v, s.glass)

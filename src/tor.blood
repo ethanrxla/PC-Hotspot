@@ -186,13 +186,13 @@ priv fn tor_hello(data: [u8], rules: Rules, device: DevicePolicy) -> Option<(str
 }
 
 priv fn tor_filter(root: str, mut stats: Counters, mut f: TorFlow, rules: Rules, device: DevicePolicy) -> bool
-    needs { Divert, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    needs { Divert, std.sys.Clock, std.sys.Fs } {
     if f.p.key.port == 53 {
         if f.p.proto == 6 && (f.up.len() < 2 || f.up.len() < 2 + read16(f.up, 0).to_u64()) { return !f.fin }
         let start: u64 = if f.p.proto == 6 { 2 } else { 0 }
         let .Some(q) = dns_parse(f.up[start..]) else { return false }
         let d = decide(rules, device, q.name)
-        record(root, mut stats, f.mac, f.p, "dns", q.name, d)?
+        record(root, mut stats, f.mac, f.p, "dns", q.name, d)
         f.up = []
         if d.blocked { tor_dns(mut f, dns_block(q, d.rule == "canary")); return true }
         if q.kind != 1 { tor_dns(mut f, dns_empty(q)); return true }
@@ -202,7 +202,7 @@ priv fn tor_filter(root: str, mut stats: Counters, mut f: TorFlow, rules: Rules,
     }
     if f.p.key.port == 443 && device.mode != "off" {
         let .Some((name, d)) = tor_hello(f.up, rules, device) else { return !f.fin && f.up.len() < 65535 }
-        record(root, mut stats, f.mac, f.p, "sni", name, d)?
+        record(root, mut stats, f.mac, f.p, "sni", name, d)
         if d.blocked { return false }
     }
     tor_begin(mut f, "")
@@ -210,7 +210,7 @@ priv fn tor_filter(root: str, mut stats: Counters, mut f: TorFlow, rules: Rules,
 
 priv fn tor_input(root: str, mut e: Engine, rules: Rules, device: DevicePolicy, mac: str,
     p: Packet, wire: [u8], index: u32, layer: u32) -> bool
-    needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let now = std.sys.Clock.now() / 1_000_000
     let udp = p.proto == 17
     let syn = p.flags & 2 != 0
@@ -228,6 +228,9 @@ priv fn tor_input(root: str, mut e: Engine, rules: Rules, device: DevicePolicy, 
     let f = if pos < e.tor.flows.len() {
         e.tor.flows.swap_remove(pos) ?? return false
     } else {
+        let used: u64 = 0
+        for flow in e.tor.flows { if flow.mac == mac { used += 1 } }
+        if used >= 128 { return reject(wire, p) }
         if (!udp && !syn) || e.tor.flows.len() >= 512 { return reject(wire, p) }
         let header: Vec<u8> = []
         header.push_bytes(wire[..p.offset])
@@ -268,7 +271,7 @@ priv fn tor_input(root: str, mut e: Engine, rules: Rules, device: DevicePolicy, 
             if (size > 0 || closing) && !tor_send(f, 16, advance(f.base, f.sent), []) { return false }
         }
     }
-    if (udp || f.established) && f.stage == 0 && !tor_filter(root, mut e.counters, mut f, rules, device)? {
+    if (udp || f.established) && f.stage == 0 && !tor_filter(root, mut e.counters, mut f, rules, device) {
         Divert.tor_close(f.fd)
         return reject(wire, p)
     }

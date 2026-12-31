@@ -1,0 +1,66 @@
+namespace hotspot
+
+// Offline policy audit. Never send the sample names to DNS or contact the
+// sites. Exercise the installed parser, sinkhole answers and TLS name checks.
+priv fn check_filter_host(rules: Rules, device: DevicePolicy, host: str, blocked: bool) -> bool {
+    for kind in [1u16, 28] {
+        let msg: Vec<u8> = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+        msg.push_bytes(dns_target(host))
+        msg.push_u16_be(kind)
+        msg.push_u16_be(1)
+        let .Some(q) = dns_parse(msg) else { return false }
+        let d = decide(rules, device, q.name)
+        if d.blocked != blocked || !d.target.is_empty() { return false }
+        if blocked {
+            let .Some(response) = dns_reply(dns_block(q, d.rule == "canary")) else { return false }
+            if response.records.len() != 1 || response.records[0].kind != kind ||
+                response.records[0].rdata != Vec.filled<u8>(if kind == 1 { 4 } else { 16 }, 0) { return false }
+        } else {
+            let .Some(forwarded) = dns_parse(dns_forward(q, d.target)) else { return false }
+            if forwarded.name != host || forwarded.kind != kind { return false }
+        }
+    }
+    hello_policy(rules, device, Hello { name: host.clone(), ech: false }).blocked == blocked
+}
+
+priv fn check_filter_policy(rules: Rules, policy: DevicePolicy, index: u64) -> bool needs { std.sys.Stdio } {
+    let gmail: u64 = 0
+    let adult: u64 = 0
+    for host in ["mail.google.com", "accounts.google.com", "gmail.com", "gmail.googleapis.com",
+                 "gmail.google.com", "imap.gmail.com", "smtp.gmail.com", "www.googleapis.com"] {
+        if check_filter_host(rules, policy, host, false) { gmail += 1 }
+        else { std.sys.Stdio.eprintln("profile=$index unexpected Gmail result for $host") }
+    }
+    for host in ["pornhub.com", "www.pornhub.com", "xvideos.com", "www.xvideos.com", "xhamster.com", "www.xhamster.com"] {
+        if check_filter_host(rules, policy, host, true) { adult += 1 }
+    }
+    std.sys.Stdio.eprintln("profile=$index Gmail-permitted=$gmail/8 adult-blocked=$adult/6 checks=A,AAAA,TLS-SNI")
+    gmail == 8 && adult == 6
+}
+
+priv fn verify_filter(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(lists) = read_lists(root) else {
+        std.sys.Stdio.eprintln("Cannot read filter cache. Run elevated with a populated cache.")
+        return 2
+    }
+    let .Some(profiles) = profiles_at(root) else { return 2 }
+    // Include saved profiles even when Windows has lost the Wi-Fi association.
+    let ok = check_filter_policy(lists.rules, DevicePolicy {}, 0)
+    let index: u64 = 0
+    for profile in profiles {
+        index += 1
+        if !check_filter_policy(lists.rules, profile.policy, index) { ok = false }
+    }
+    std.sys.Stdio.eprintln("saved=$index default-policy=0 offline-only")
+    if ok { 0 } else { 1 }
+}
+
+test "offline audit verifies DNS answers and TLS for both verdicts" {
+    let rules = Rules {}
+    assert add_list(mut rules, "mock", false, "blocked.test\n") == 1
+    let d = DevicePolicy {}
+    assert check_filter_host(rules, d, "sub.blocked.test", true)
+    assert check_filter_host(rules, d, "mail.test", false)
+    assert !check_filter_host(rules, d, "blocked.test", false)
+    assert !check_filter_host(rules, DevicePolicy { mode: "off" }, "blocked.test", true)
+}

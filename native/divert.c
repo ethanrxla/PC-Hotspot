@@ -1,8 +1,10 @@
 // Single-owner WinDivert 2.2 x64 ABI bridge. Keep the two overlapped
 // operations in native storage: Windows may write after a Blood borrow ends.
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -61,7 +63,92 @@ DWORD pc_open(BOOL dry, const char *network, const char *forward) {
     return 0;
 }
 
+// Windows' sharing driver forwards its own copy of every client packet, even
+// one this engine captured. On a tunnelled device that copy races the tunnel:
+// it exposes the home address and resets the device's connections. Block it
+// just above that driver, except for local and Tailscale destinations, which
+// leave directly. The session is dynamic, so the filters die with the engine.
+#include <initguid.h>
+#include <fwpmu.h>
+DEFINE_GUID(guard_layer, 0xa82acc24, 0x4ee1, 0x4ee1, 0xb4, 0x65, 0xfd, 0x1d, 0x25, 0xcb, 0x10, 0xa4);
+DEFINE_GUID(guard_src, 0xae96897e, 0x2e94, 0x4bc9, 0xb3, 0x13, 0xb2, 0x7e, 0xe8, 0x0e, 0x57, 0x4d);
+DEFINE_GUID(guard_dst, 0x2d79133b, 0xb390, 0x45c6, 0x86, 0x99, 0xac, 0xac, 0xea, 0xaf, 0xed, 0x33);
+DEFINE_GUID(guard_sublayer, 0xeebecc03, 0xced4, 0x4380, 0x81, 0x9a, 0x27, 0x34, 0x39, 0x7b, 0x2b, 0x74);
+#define GUARD_CLIENTS 254
+#define GUARD_EXEMPT 1024
+static HANDLE guard;
+static UINT64 guard_id[GUARD_CLIENTS];
+static UINT guard_count;
+static BYTE guard_seen[4 * (GUARD_CLIENTS + GUARD_EXEMPT)];
+static size_t guard_n, guard_m;
+
+static UINT32 be32(const BYTE *p) { return (UINT32)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static int by_low(const void *a, const void *b) {
+    UINT32 x = ((const FWP_RANGE0 *)a)->valueLow.uint32, y = ((const FWP_RANGE0 *)b)->valueLow.uint32;
+    return (x > y) - (x < y);
+}
+
+// Destinations to block: every address outside the sorted exemptions.
+static UINT guard_gaps(const BYTE *exempt, size_t m, FWP_RANGE0 *gap) {
+    static const UINT32 fixed[][2] = {
+        {0x0A000000, 0x0AFFFFFF}, {0x64400000, 0x647FFFFF}, {0xAC100000, 0xAC1FFFFF},
+        {0xC0A80000, 0xC0A8FFFF}, {0xC0C80000, 0xC0C800FF}, {0xE0000000, 0xFFFFFFFF}};
+    static FWP_RANGE0 skip[GUARD_EXEMPT + 6];
+    UINT k = 0, n = 0;
+    for (; k < 6; ++k) { skip[k].valueLow.uint32 = fixed[k][0]; skip[k].valueHigh.uint32 = fixed[k][1]; }
+    for (size_t i = 0; i < m; i += 4, ++k) skip[k].valueLow.uint32 = skip[k].valueHigh.uint32 = be32(exempt + i);
+    qsort(skip, k, sizeof(*skip), by_low);
+    UINT64 at = 0;
+    for (UINT i = 0; i < k; ++i) {
+        if (skip[i].valueLow.uint32 > at) {
+            gap[n].valueLow.type = gap[n].valueHigh.type = FWP_UINT32;
+            gap[n].valueLow.uint32 = (UINT32)at;
+            gap[n++].valueHigh.uint32 = skip[i].valueLow.uint32 - 1;
+        }
+        if ((UINT64)skip[i].valueHigh.uint32 + 1 > at) at = (UINT64)skip[i].valueHigh.uint32 + 1;
+    }
+    return n;
+}
+
+// Both lists are packed big-endian IPv4 addresses. Returns a Win32 error.
+DWORD pc_guard(const BYTE *clients, size_t n, const BYTE *exempt, size_t m) {
+    if (n % 4 || m % 4 || n > 4 * GUARD_CLIENTS || m > 4 * GUARD_EXEMPT) return ERROR_INVALID_PARAMETER;
+    if (n == guard_n && m == guard_m && !memcmp(guard_seen, clients, n) && !memcmp(guard_seen + n, exempt, m)) return 0;
+    DWORD e;
+    if (!guard) {
+        FWPM_SESSION0 session = {.flags = FWPM_SESSION_FLAG_DYNAMIC};
+        if ((e = FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &session, &guard))) { guard = NULL; return e; }
+    }
+    static FWP_RANGE0 gap[GUARD_EXEMPT + 7];
+    static FWPM_FILTER_CONDITION0 c[GUARD_EXEMPT + 8];
+    UINT64 id[GUARD_CLIENTS], weight = 0xFFFFFFFFFFFFFFFEULL;
+    UINT gaps = guard_gaps(exempt, m, gap);
+    c[0] = (FWPM_FILTER_CONDITION0){.fieldKey = guard_src, .matchType = FWP_MATCH_EQUAL, .conditionValue.type = FWP_UINT32};
+    // Conditions on the same field are alternatives.
+    for (UINT i = 0; i < gaps; ++i) {
+        c[i + 1] = (FWPM_FILTER_CONDITION0){.fieldKey = guard_dst, .matchType = FWP_MATCH_RANGE, .conditionValue.type = FWP_RANGE_TYPE};
+        c[i + 1].conditionValue.rangeValue = &gap[i];
+    }
+    if ((e = FwpmTransactionBegin0(guard, 0))) return e;
+    for (UINT i = 0; !e && i < guard_count; ++i) e = FwpmFilterDeleteById0(guard, guard_id[i]);
+    for (UINT i = 0; !e && i < n / 4; ++i) {
+        c[0].conditionValue.uint32 = be32(clients + 4 * i);
+        FWPM_FILTER0 f = {.displayData.name = L"PC-Hotspot tunnel leak guard", .layerKey = guard_layer,
+            .subLayerKey = guard_sublayer, .action.type = FWP_ACTION_BLOCK, .numFilterConditions = gaps + 1, .filterCondition = c};
+        f.weight.type = FWP_UINT64;
+        f.weight.uint64 = &weight;
+        e = FwpmFilterAdd0(guard, &f, NULL, &id[i]);
+    }
+    if (!e) e = FwpmTransactionCommit0(guard);
+    if (e) { FwpmTransactionAbort0(guard); return e; }
+    memcpy(guard_id, id, sizeof(*id) * (guard_count = (UINT)(n / 4)));
+    memcpy(guard_seen, clients, guard_n = n);
+    memcpy(guard_seen + n, exempt, guard_m = m);
+    return 0;
+}
+
 void pc_close(void) {
+    if (guard) { FwpmEngineClose0(guard); guard = NULL; guard_count = 0; guard_n = guard_m = 0; }
     for (int i = 0; i < 2; ++i) {
         Slot *s = &slot[i];
         if (s->handle && s->handle != INVALID_HANDLE_VALUE) {
@@ -170,6 +257,7 @@ UINT64 pc_rss(void) {
 }
 DWORD pc_pid(void) { return GetCurrentProcessId(); }
 
+void pc_retry_delay(void) { Sleep(500); }
 static HANDLE monitor;
 BOOL pc_watch(void) {
     if (monitor) return WaitForSingleObject(monitor, 0) == WAIT_TIMEOUT;
@@ -177,7 +265,8 @@ BOOL pc_watch(void) {
     UINT n = GetSystemDirectoryW(exe, MAX_PATH);
     if (!n || n >= MAX_PATH - 48) return FALSE;
     wcscat(exe, L"\\WindowsPowerShell\\v1.0\\powershell.exe");
-    swprintf(cmd, 2*MAX_PATH, L"\"%ls\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\\watchdog.ps1 -EnginePid %lu", exe, pc_pid());
+    swprintf(cmd, 2*MAX_PATH, L"\"%ls\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\\watchdog.ps1 -EnginePid %lu -Network %llu -Forward %llu", exe, pc_pid(),
+             (UINT64)slot[0].handle, (UINT64)slot[1].handle);
     PROCESS_INFORMATION pi;
     STARTUPINFOW si = {.cb = sizeof(si)};
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return FALSE;

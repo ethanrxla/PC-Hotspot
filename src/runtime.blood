@@ -1,6 +1,23 @@
 namespace hotspot
 
 
+priv fn refresh_leases(root: str, mut e: Engine, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The watchdog holds devices.json empty through acknowledgment and
+    // adapter discovery. Never load a snapshot while a reset is pending.
+    if std.sys.Fs.exists("$root/leases.reset")? {
+        let generation = std.sys.Fs.read("$root/leases.reset")?
+        e.clients.clear()
+        e.leases.clear()
+        e.tickets.clear()
+        e.streams.clear()
+        std.sys.Fs.remove("$root/leases.reset")?
+        std.sys.Fs.write_atomic("$root/leases.ack", generation)?
+        return
+    }
+    e.clients = with_leases(read_json<Vec<Client>>("$root/devices.json", []), mut e.leases, now)
+    prune_tickets(mut e.tickets, e.clients, now)
+}
+
 priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>,
     jobs: std.sync.Channel<DnsJob>, answers: std.sync.Channel<DnsJob>) -> bool
     needs { Protection, std.sys.Env, std.sys.Process, Divert, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
@@ -16,7 +33,9 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
         std.sys.Stdio.eprintln("WinDivert open failed ($err)")
         return false
     }
-    defer { let _ = shell_script("stop") }
+    defer {
+        while !shell_script("stop") { Divert.retry_delay() }
+    }
     let e = Engine {}
     defer Divert.tor_stop()
     e.counters = read_json("$root/counters.json", Counters {})
@@ -34,15 +53,17 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 if e.counters.day != now / 86400 { e.counters = Counters { day: now / 86400 } }
                 e.alternate = preferences(root).alternate
                 tick = now
+                e.quic_errors = 0
                 expire(mut e.streams, now)
                 if snapshots.try_recv() is .Ok(snapshot) { lists = snapshot }
                 e.profiles = profiles_at(root) ?? return false
-                e.clients = read_json<Vec<Client>>("$root/devices.json", [])
+                refresh_leases(root, mut e, now)?
                 let settings = routing_settings(root)
                 e.new_devices = settings.new_devices.clone()
                 tor_supervise(mut e.tor, root, now)
                 wg_refresh(root, mut e.wg, e.profiles, settings.vpn, now)?
                 e.options = route_options(root)
+                wg_guard(mut e, lists)
                 e.ssid = read_json("$root/status.json", Status {}).ssid
                 traffic_tick(mut e.traffic, read_json("$root/status.json", Status {}), e.clients, now)
                 store_json("$root/counters.json", e.counters)?
@@ -58,7 +79,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
             wg_drain(mut e.wg, e.clients, e.profiles, e.new_devices, e.options, mut buffer, now)
             let n = Divert.receive(mut buffer, mut index, mut layer)
             if n < 0 { return false }
-            if n > 0 && !dispatch(root, mut e, lists, mut buffer[..n.to_u64()], layer, index, jobs)? { return false }
+            if n > 0 && !dispatch(root, mut e, lists, mut buffer[..n.to_u64()], layer, index, jobs) { return false }
         }
     }
     false
@@ -70,7 +91,8 @@ priv fn shell_script(script: str) -> bool needs { std.sys.Env, std.sys.Process }
     cmd.args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", if script == "stop" { "scripts/hotspot.ps1" } else { "scripts/$script.ps1" }]
     if script == "stop" { cmd.args.push("stop") }
     let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    result.is_some()
+    let .Some(outcome) = result else { return false }
+    outcome.status == .Code(0) && !outcome.timed_out
 }
 
 priv fn run_engine(root: str) -> u8
@@ -87,9 +109,10 @@ priv fn run_engine(root: str) -> u8
     }
     let listener = http.listen(9090) ?? return 1
     defer std.sys.Net.close_quiet(move listener)
-    // Keep the token across restarts so a signed-in browser stays signed in.
+    // Rotate any legacy master that might still be in a port-blind cookie.
+    let browser = (std.sys.Fs.read_text("$root/browser.token") ?? "").trim()
     let token = (std.sys.Fs.read_text("$root/admin.token") ?? "").trim()
-    let valid = token.len() == 64
+    let valid = token.len() == 64 && browser.len() == 64
     for i in 0..token.len() {
         let c = token.byte(i)
         if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { valid = false }
@@ -97,6 +120,8 @@ priv fn run_engine(root: str) -> u8
     if !valid {
         token = std.enc.hex_str(std.sys.Random.bytes(32) ?? return 1)
         std.sys.Fs.write_atomic("$root/admin.token", token) ?? return 1
+        let fresh = std.enc.hex_str(std.sys.Random.bytes(32) ?? return 1)
+        std.sys.Fs.write_atomic("$root/browser.token", fresh) ?? return 1
     }
     let win = std.sys.Env.var("SystemRoot") ?? return 1
     let _ = update_lists(root, false, win)

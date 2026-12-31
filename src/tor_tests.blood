@@ -27,7 +27,7 @@ test "Tor never hands ordinary packets to Direct even with filtering off" {
     assert route_classify(rt_packet("198.51.100.1", 53, 6), d, "tor", lists) is .Tor
     assert route_classify(rt_packet("198.51.100.1", 443, 17), d, "tor", lists) is .Stop(_)
     assert route_classify(rt_packet("2001:db8::1", 443, 6), d, "tor", lists) is .Stop(_)
-    assert route_classify(rt_packet("198.51.100.1", 41641, 17), d, "tor", lists) is .Pass
+    assert route_classify(rt_packet("198.51.100.1", 41641, 17), d, "tor", lists) is .Stop(_)
     assert route_classify(rt_packet("100.64.0.1", 443, 6), d, "tor", lists) is .Pass
     assert route_classify(rt_packet(GATEWAY_IP, 80, 6), d, "tor", lists) is .Portal
 }
