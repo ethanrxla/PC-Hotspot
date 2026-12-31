@@ -1,0 +1,41 @@
+namespace hotspot
+
+priv fn wlan_record(seen: u32, mhz: u32, center: u32, width: u8, dbm: u8, ssid: str) -> Vec<u8> {
+    let r = Vec.filled<u8>(WLAN_RECORD, 0)
+    let freq = mhz | (center << 16)
+    for k in 0..4 {
+        r[k] = ((seen >> (k * 8).to_u32()) & 255).to_u8()
+        r[4 + k] = ((freq >> (k * 8).to_u32()) & 255).to_u8()
+    }
+    r[8] = width
+    r[9] = dbm
+    r[10] = 0x02
+    r[15] = 0xaf
+    r[16] = ssid.len().to_u8()
+    for k in 0..ssid.len() { r[17 + k] = ssid.byte(k) }
+    r
+}
+
+test "WLAN records decode to networks and unsafe names are dropped" {
+    let raw = wlan_record(1800000000, 5220, 5210, 80, 194, "Lab")
+    for b in wlan_record(1800000000, 2437, 2437, 20, 176, "a\nb") { raw.push(b) }
+    raw.push(7)
+    let n = wlan_networks(raw)
+    assert n.len() == 2
+    assert n[0].ssid == "Lab" && n[0].mac == "02:00:00:00:00:af" && n[0].seen == 1800000000
+    assert n[0].mhz == 5220 && n[0].center == 5210 && n[0].width == 80 && n[0].dbm == -62
+    assert n[1].ssid == "" && n[1].dbm == -80
+}
+
+test "a sweep keeps the strongest signal per channel and history is bounded" {
+    let raw: Vec<u8> = []
+    for b in wlan_record(100, 2412, 2412, 20, 190, "one") { raw.push(b) }
+    for b in wlan_record(100, 2412, 2412, 20, 200, "two") { raw.push(b) }
+    for b in wlan_record(40, 2437, 2437, 20, 180, "old") { raw.push(b) }
+    let s = Spectrum { networks: wlan_networks(raw) }
+    assert swept(s.networks, 104) && !swept(s.networks, 107)
+    for i in 0..SWEEPS + 3 { add_sweep(mut s, 100 + i) }
+    assert s.sweeps.len() == SWEEPS && s.sweeps[0].ts == 103
+    assert s.sweeps[0].peaks.len() == 2 && s.sweeps[0].peaks[0].dbm == -56
+    assert !swept([], 104)
+}

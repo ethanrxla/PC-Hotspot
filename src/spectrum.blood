@@ -1,0 +1,119 @@
+namespace hotspot
+
+// Wi-Fi networks around this PC for the dashboard Spectrum page. Windows sweeps the bands about
+// once a minute by itself; this reads what it heard and keeps the strongest signal per channel.
+priv const WLAN_RECORD: u64 = 52
+priv const SWEEPS: u64 = 24
+
+@derive(std.Json)
+priv struct Network { ssid: str, mac: str, mhz: u32, center: u32, width: u32, dbm: i32, seen: u64 }
+@derive(std.Json, Copy)
+priv struct Peak { center: u32, width: u32, dbm: i32 }
+@derive(std.Json)
+priv struct Sweep { ts: u64, peaks: Vec<Peak> = [] }
+@derive(std.Json)
+priv struct Spectrum { error: str = "", networks: Vec<Network> = [], sweeps: Vec<Sweep> = [] }
+
+priv shareable extern service Wlan {
+    fn read(mut out: [u8], scan: i32) -> i32 = "pc_wlan"
+}
+
+priv fn wlan_u32(raw: [u8], at: u64) -> u32 {
+    raw[at].to_u32() | (raw[at + 1].to_u32() << 8) | (raw[at + 2].to_u32() << 16) | (raw[at + 3].to_u32() << 24)
+}
+
+priv fn wlan_networks(raw: [u8]) -> Vec<Network> {
+    let out: Vec<Network> = []
+    for i in 0..raw.len() / WLAN_RECORD {
+        let r = raw[i * WLAN_RECORD..(i + 1) * WLAN_RECORD]
+        let mac = std.bytes.Bytes.new()
+        for k in 10..16 {
+            if k > 10 { mac.push_byte(':') }
+            mac.push_byte(std.enc.hex_digit_lower((r[k] >> 4).to_u64()))
+            mac.push_byte(std.enc.hex_digit_lower((r[k] & 15).to_u64()))
+        }
+        let size = std.num.min(r[16].to_u64(), 32)
+        // Names are chosen by strangers: drop invalid text and control characters.
+        let name = std.text.from_utf8_slice(r[17..17 + size]) ?? ""
+        let clean = true
+        for k in 0..name.len() { if name.byte(k) < 32 || name.byte(k) == 127 { clean = false } }
+        let freq = wlan_u32(r, 4)
+        out.push(Network { ssid: if clean { name.clone() } else { "" }, mac: mac.to_str() ?? "", mhz: freq & 65535, center: freq >> 16,
+            width: r[8].to_u32(), dbm: r[9].to_i32() - 256, seen: wlan_u32(r, 0).to_u64() })
+    }
+    out
+}
+
+priv fn strongest(networks: Vec<Network>) -> Vec<Peak> {
+    let out: Vec<Peak> = []
+    for n in networks {
+        let known = false
+        for p in mut out {
+            if p.center == n.center && p.width == n.width {
+                known = true
+                p.dbm = std.num.max(p.dbm, n.dbm)
+            }
+        }
+        if !known { out.push(Peak { center: n.center, width: n.width, dbm: n.dbm }) }
+    }
+    out
+}
+
+// A sweep landed when at least a third of the networks were heard in the last few seconds.
+priv fn swept(networks: Vec<Network>, now: u64) -> bool {
+    let fresh: u64 = 0
+    for n in networks { if n.seen + 6 >= now { fresh += 1 } }
+    fresh > 0 && fresh * 3 >= networks.len()
+}
+
+priv fn add_sweep(mut s: Spectrum, now: u64) {
+    s.sweeps.push(Sweep { ts: now, peaks: strongest(s.networks) })
+    if s.sweeps.len() > SWEEPS { let _ = s.sweeps.remove(0) ?? return }
+}
+
+priv fn wlan_error(code: i32) -> str {
+    match code {
+        -5 => "Windows is blocking the network list. Turn on Location services for desktop apps."
+        -1062 => "The Windows WLAN service is not running."
+        -1168 => "No Wi-Fi card found."
+        _ => "Windows could not read the Wi-Fi card (error ${0 - code})."
+    }
+}
+
+// Never ends the engine: any failure becomes text on the page and the next pass tries again.
+priv fn spectrum_worker(root: str) -> bool needs { Wlan, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = Spectrum {}
+    let buffer = Vec.filled<u8>(WLAN_RECORD * 512, 0)
+    let saved = ""
+    let landed: u64 = 0
+    let asked: u64 = 0
+    while true {
+        let now = seconds()
+        if std.sys.Fs.exists("$root/scan") ?? false {
+            let _ = try std.sys.Fs.remove("$root/scan")
+            // Windows allows one sweep every four seconds. Hotspot devices share this radio.
+            if now >= asked + 8 {
+                asked = now
+                let _ = Wlan.read(mut buffer, 1)
+            }
+        }
+        let n = Wlan.read(mut buffer, 0)
+        if n < 0 { s.error = wlan_error(n) } else {
+            s.error = ""
+            s.networks = wlan_networks(buffer[..n.to_u64()])
+            let last = if s.sweeps.is_empty() { 0 } else { s.sweeps[s.sweeps.len() - 1].ts }
+            if landed == 0 && now >= last + 12 && swept(s.networks, now) { landed = now }
+            // Wait for the rest of the sweep before keeping it.
+            if (landed > 0 && now >= landed + 4) || (last == 0 && !s.networks.is_empty()) {
+                landed = 0
+                add_sweep(mut s, now)
+            }
+        }
+        let text = std.json.encode(s)
+        if text != saved {
+            if (try std.sys.Fs.write_atomic("$root/spectrum.json", text)).is_ok() { saved = text }
+        }
+        std.tasks.sleep(std.time.millis(2000)) ?? return false
+    }
+    false
+}
