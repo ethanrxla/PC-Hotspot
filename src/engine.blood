@@ -92,7 +92,7 @@ priv fn answer_dns(root: str, mut e: Engine, rules: Rules, device: DevicePolicy,
     needs { Divert, std.sys.Clock, std.sys.Fs } {
     let .Some(q) = dns_parse(query) else { return reject(wire, p) }
     let d = firewall_name(e.firewall, mut e.score, mac, q.name, decide(rules, device, q.name))
-    if !d.blocked && (q.kind == 64 || q.kind == 65) { d.rule = "strip-https-svcb" }
+    if !d.blocked && d.rule != "safesearch" && (q.kind == 64 || q.kind == 65) { d.rule = "strip-https-svcb" }
     record(root, mut e.counters, mut e.score, mac, p, "dns", q.name, d)
     let route = wg_device_route(e, mac, p)
     let tunnel = route.starts_with("wg:")
@@ -191,17 +191,18 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
     }
     if layer == 1 { e.counters.forwarded += 1 }
     let mac = identity(e.clients, p.key.src)
+    // Keep the local gateway ping independent of route selection.
+    if !e.firewall.cut.contains(mac) {
+        let pong = echo_reply(wire, p)
+        if !pong.is_empty() { return inject_reply(move pong) }
+    }
     count_upload(mut e.traffic, mac, wire.len())
     let device = profile_for(e.profiles, mac)
     let route = wg_device_route(e, mac, p)
     let tunnel = wg_steer(route, p, lists)
     let portal = false
     match firewall_action(e.firewall, mut e.score, mac, p, device, route, lists) {
-        .Pass => {
-            let pong = echo_reply(wire, p)
-            if !pong.is_empty() { return inject_reply(move pong) }
-            return wg_forward(mut e.wg, route, tunnel, mac, mut wire, seconds())
-        }
+        .Pass => return wg_forward(mut e.wg, route, tunnel, mac, mut wire, seconds())
         .Stop(rule) => {
             // A device on the sign-in page retries constantly: don't flood the request log.
             if rule != "portal" { record(root, mut e.counters, mut e.score, mac, p, "transport", p.key.dst, Decision { rule: rule.clone(), blocked: true }) }

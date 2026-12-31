@@ -209,6 +209,10 @@ priv fn authorized(headers: AdminHeaders, token: str) -> bool {
         !token.is_empty() && headers.auth == "Bearer $token"
 }
 
+priv fn admin_access(headers: AdminHeaders, token: str, session: str) -> bool {
+    authorized(headers, token) || (session.len() == 64 && authorized(headers, session))
+}
+
 priv layer Control(root: str, token: str, win: str): http.App needs { Protection, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/dashboard", 9)?
@@ -258,7 +262,7 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
             origin: req.header("origin") ?? "",
             auth: req.header("authorization") ?? ""
         }
-        if !authorized(headers, token) && !(session.len() == 64 && authorized(headers, session)) {
+        if !admin_access(headers, token, session) {
             return http.Response.json(403, "local admin token required")
         }
         if http.unmatched_response(req) is .Some(r) { return r }

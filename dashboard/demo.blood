@@ -95,3 +95,15 @@ priv fn demo_step(mut d: Snapshot) {
         if d.events.len() > 200 { let _ = d.events.pop() ?? return }
     }
 }
+
+priv fn demo_wall() -> Wall {
+    let sample: Vec<str> = ["adult", "vpn", "dns", "own", "cut", "other"]
+    let config = Firewall { revision: 2, cut: [], rules: [
+        FirewallRule { id: 1, mac: "", kind: "site", value: "example.org", allow: false, enabled: true },
+        FirewallRule { id: 2, mac: "", kind: "ip", value: "203.0.113.0/24", allow: true, enabled: true }
+    ] }
+    Wall { config, loaded: true, batch: sample.clone(), score: Score { today: 384, high: 1024, recent: sample,
+        hits: [Hit { key: "adult", count: 211 }, Hit { key: "vpn", count: 92 }, Hit { key: "dns", count: 36 },
+            Hit { key: "own-1", count: 18 }, Hit { key: "own-2", count: 7 }, Hit { key: "safesearch", count: 41 },
+            Hit { key: "quic", count: 27 }] } }
+}

@@ -81,7 +81,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
             if !tor_pump(mut e, std.sys.Clock.now() / 1_000_000) { return false }
             wg_drain(mut e.wg, e.clients, e.profiles, e.new_devices, e.options, mut buffer, now)
             let n = Divert.receive(mut buffer, mut index, mut layer)
-            if n < 0 { return false }
+            if n < 0 || n.to_u64() > buffer.len() { return false }
             if n > 0 && !dispatch(root, mut e, lists, mut buffer[..n.to_u64()], layer, index, jobs) { return false }
         }
     }

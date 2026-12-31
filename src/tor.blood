@@ -200,7 +200,7 @@ priv fn tor_filter(root: str, mut stats: Counters, fw: Firewall, mut score: Scor
         f.query = .Some(q)
         return tor_begin(mut f, name)
     }
-    if f.p.key.port == 443 && device.mode != "off" {
+    if f.p.key.port == 443 && (device.mode != "off" || inspect_sites(fw, f.mac)) {
         let .Some((name, d)) = tor_hello(f.up, rules, device) else { return !f.fin && f.up.len() < 65535 }
         d = firewall_name(fw, mut score, f.mac, name, d)
         record(root, mut stats, mut score, f.mac, f.p, "sni", name, d)

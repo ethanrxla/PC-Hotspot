@@ -75,15 +75,21 @@ priv fn wg_guard(mut e: Engine, lists: Lists) needs { Divert, std.sys.Stdio } {
         std.sys.Stdio.eprintln(if code == 0 { "tunnel leak guard active" } else { "tunnel leak guard failed ($code)" })
     }
     e.guard_error = code
+    e.score.guard = Divert.firewall(forwarding_plan(e.clients, e.firewall))
+}
+
+// IPFORWARD cannot express an earlier transport exception. Stop projecting
+// at that point rather than silently deny a permitted connection.
+priv fn forwarding_plan(clients: Vec<Client>, f: Firewall) -> str {
     let plan = ""
-    for c in e.clients {
+    for c in clients {
         let sources = c.ipv6.clone()
         if !c.ip.is_empty() { sources.push(c.ip.clone()) }
         let mac = mac_text(c.mac)
         for src in sources {
             if (try std.sys.IpAddr.parse(src)).is_err() { continue }
-            if e.firewall.cut.contains(mac) { plan.push("$src !\n"); continue }
-            for r in e.firewall.rules {
+            if f.cut.contains(mac) { plan.push("$src !\n"); continue }
+            for r in f.rules {
                 if !r.enabled || (!r.mac.is_empty() && r.mac != mac) { continue }
                 if r.kind != "ip" {
                     if r.allow && r.kind != "site" { break }
@@ -95,7 +101,7 @@ priv fn wg_guard(mut e: Engine, lists: Lists) needs { Divert, std.sys.Stdio } {
             }
         }
     }
-    e.score.guard = Divert.firewall(plan)
+    plan
 }
 
 priv fn wg_reason(route: str, options: RouteOptions) -> str {

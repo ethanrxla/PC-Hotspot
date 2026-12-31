@@ -82,6 +82,7 @@ priv fn firewall_at(root: str) -> Option<Firewall> needs { std.sys.Fs } {
 
 priv fn firewall_view(root: str) -> FirewallView needs { std.sys.Fs } {
     let score = read_json("$root/score.json", Score {})
+    if score.today > 9007199254740991 || score.high > 9007199254740991 || score.updated > 9007199254740991 { score = Score {} }
     let config = firewall_at(root) ?? {
         score.damaged = true
         parse_firewall(std.sys.Fs.read_text("$root/firewall-good.json") ?? "") ?? empty_firewall()
@@ -164,10 +165,21 @@ priv fn firewall_name(f: Firewall, mut score: Score, mac: str, name: str, base: 
     base.clone()
 }
 
+priv fn inspect_sites(f: Firewall, mac: str) -> bool {
+    for r in f.rules {
+        if r.enabled && r.kind == "site" && (r.mac.is_empty() || r.mac == mac) { return true }
+    }
+    false
+}
+
 priv fn firewall_action(f: Firewall, mut score: Score, mac: str, p: Packet, device: DevicePolicy, route: str, lists: Lists) -> Action {
     if p.key.port == 9090 { return .Stop("control") }
     if f.cut.contains(mac) { return .Stop("cut") }
     let base = route_classify(p, device, route, lists)
+    if base is .Pass && (p.proto == 6 || p.proto == 17) && inspect_sites(f, mac) {
+        if p.key.port == 53 { base = .Dns }
+        if p.key.port == 443 { base = if p.proto == 6 { .Tls } else { .Stop("quic") } }
+    }
     if wg_dhcp(p) || (p.key.dst == GATEWAY_IP && p.key.port == 53) || base is .Portal { return base }
     for r in f.rules {
         if !r.enabled || (!r.mac.is_empty() && r.mac != mac) { continue }
@@ -175,9 +187,9 @@ priv fn firewall_action(f: Firewall, mut score: Score, mac: str, p: Packet, devi
             "protocol" => (r.value == "TCP" && p.proto == 6) || (r.value == "UDP" && p.proto == 17)
             "port" => (std.num.parse_u64(r.value) ?? 0) == p.key.port.to_u64()
             "ip" => {
-                let table = Rules {}
-                if policy_network(r.value) is .Some(net) { table.networks.insert(net, "match") }
-                !ip_rule(table, p.key.dst).is_empty()
+                if policy_network(r.value) is .Some(net) && (try std.sys.IpAddr.parse(p.key.dst)) is .Ok(addr) {
+                    net.contains(addr)
+                } else { false }
             }
             _ => false
         }
@@ -203,7 +215,7 @@ priv fn firewall_action(f: Firewall, mut score: Score, mac: str, p: Packet, devi
 // A non-SYN segment without its approval is reset by dispatch.
 priv fn install_firewall(mut e: Engine, move f: Firewall) needs { Divert } {
     if e.firewall == f { return }
-    e.streams.retain(|s| s.portal && !f.cut.contains(s.mac))
+    revoke_streams(mut e.streams, f)
     for flow in e.tor.flows { Divert.tor_close(flow.fd) }
     e.tor.flows.clear()
     for t in mut e.wg { t.flows.clear() }
@@ -213,6 +225,8 @@ priv fn install_firewall(mut e: Engine, move f: Firewall) needs { Divert } {
 priv fn refresh_firewall(root: str, mut e: Engine, first: bool) needs { Divert, std.sys.Fs } {
     if first {
         e.score = read_json("$root/score.json", Score {})
+        if e.score.today > 9007199254740991 || e.score.high > 9007199254740991 { e.score = Score {} }
+        e.score.hits.retain(|h| h.count <= 9007199254740991)
         if parse_firewall(std.sys.Fs.read_text("$root/firewall-good.json") ?? "") is .Some(saved) {
             install_firewall(mut e, saved)
         }
@@ -224,4 +238,8 @@ priv fn refresh_firewall(root: str, mut e: Engine, first: bool) needs { Divert, 
         e.score.damaged = false
     }
     e.score.revision = e.firewall.revision
+}
+
+priv fn revoke_streams(mut streams: Vec<Stream>, f: Firewall) {
+    streams.retain(|s| s.portal && !f.cut.contains(s.mac))
 }

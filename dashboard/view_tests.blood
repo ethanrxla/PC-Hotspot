@@ -11,7 +11,7 @@ test "every ported page renders with demo data and the sidebar navigates" {
     assert s.demo && s.page == "Overview" && s.data.clients.len() == 3
     let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
     render(mut w, s)
-    for page in ["Devices", "Traffic", "Spectrum", "Requests", "Network", "Routing", "Overview"] {
+    for page in ["Devices", "Traffic", "Spectrum", "Firewall", "Requests", "Network", "Routing", "Overview"] {
         let id = ui.key("root").child("nav").child(page)
         w.input_with(mut s, .Activate { id }, draw, on)
         assert s.page == page
@@ -227,4 +227,24 @@ test "spectrum polls only on its page" {
     cmds = on(mut s, .Scan, move cmds)
     let .Some(q) = take(mut s) else { assert false; return }
     assert q.path == "spectrum/scan" && q.method == "POST"
+}
+
+test "firewall demo edits remain local and narrow view renders" {
+    let s = State { compact: true, glass: true }
+    boot(mut s, "?demo&page=firewall")
+    assert s.page == "Firewall" && s.wall.loaded
+    let w = ui.Scene.open<Msg>(8192, 390.0, 844.0)
+    render(mut w, s)
+    wall_next(mut s)
+    wall_change(mut s, "cut", 0)
+    assert s.wall.config.cut.contains(s.wall.mac)
+    wall_change(mut s, "cut", 0)
+    assert s.wall.config.cut.is_empty()
+    s.wall.value = "example.net"
+    wall_change(mut s, "add", 0)
+    assert s.wall.config.rules.len() == 3 && s.queue.is_empty()
+    wall_change(mut s, "toggle", 1)
+    assert !s.wall.config.rules[0].enabled
+    wall_change(mut s, "delete", 1)
+    assert s.wall.config.rules.len() == 2
 }

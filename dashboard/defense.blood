@@ -1,0 +1,98 @@
+namespace dashboard
+
+// A bounded packet display. The host only needs a fresh mesh while a salvo runs.
+priv fn pixel(mut m: Vec<f32>, x: f32, y: f32, w: f32, h: f32, ink: u32, a: f32) {
+    if m.len() + 36 >= 131072 { return }
+    quad(mut m, P { x, y }, P { x: x + w, y }, P { x: x + w, y: y + h }, P { x, y: y + h }, ink, a, a, a, a)
+}
+
+priv fn sprite(kind: str) -> (u32, Vec<u32>) {
+    match kind {
+        "adult" => (PINK, [68, 238, 511, 341, 511, 186, 273])
+        "vpn" => (GOLD, [56, 124, 254, 455, 511, 108, 198])
+        "dns" => (PLUM, [146, 84, 254, 313, 511, 84, 146])
+        "own" => (EMBER, [16, 56, 124, 495, 254, 68, 130])
+        "cut" => (BLOOD, [257, 387, 238, 124, 238, 387, 257])
+        "cannon" => (INK, [16, 16, 56, 186, 511, 455, 511])
+        _ => (MUTED, [56, 198, 273, 471, 511, 170, 68])
+    }
+}
+
+priv fn draw_sprite(mut m: Vec<f32>, kind: str, x: f32, y: f32, size: f32) {
+    let (color, rows) = sprite(kind)
+    for j in 0..rows.len() {
+        for i in 0..9 {
+            if rows[j] & (1u32 << i.to_u32()) == 0 { continue }
+            let left = x + (i.to_f32() - 4.5) * size
+            let top = y + j.to_f32() * size
+            pixel(mut m, left - 2.0, top - 2.0, size + 4.0, size + 4.0, color, 0.09)
+            pixel(mut m, left, top, size, size, color, 1.0)
+        }
+    }
+}
+
+priv fn defense_mesh(events: Vec<str>, ms: u64, w: f32, h: f32) -> Vec<f32> {
+    let m: Vec<f32> = []
+    if w < 60.0 || h < 80.0 { return m }
+    pixel(mut m, 0.0, 0.0, w, h, WELL, 0.98)
+    for i in 0..112 {
+        let x = ((i * 347 + 19) % 997).to_f32() / 997.0 * w
+        let y = ((i * i * 13 + 83) % 251).to_f32() / 251.0 * h
+        pixel(mut m, x, y, 1.5, 1.5, PINK, if i % 5 == 0 { 0.75 } else { 0.28 })
+    }
+    for i in 0..6 { pixel(mut m, 0.0, h - 4.0 - (i * i).to_f32(), w, 1.0, BLOOD, 0.26) }
+    let n = std.num.min(events.len(), if w < 500.0 { 6 } else { 12 })
+    let size = if w < 500.0 { 3.0 } else { 4.0 }
+    let cannon = w / 2.0
+    let t = ms.to_f32()
+    for i in 0..n {
+        let kind = events[events.len() - n + i]
+        let x = (i.to_f32() + 0.5) * w / n.to_f32()
+        let phase = i.to_f32() / n.to_f32()
+        let impact = 760.0 + 1050.0 * phase
+        let y = 14.0 + (i % 3).to_f32() * 14.0 + 42.0 * std.num.clamp(t / impact, 0.0, 1.0)
+        if t < impact {
+            draw_sprite(mut m, kind, x, y, size)
+            if t >= impact - 1050.0 / n.to_f32() { cannon = x }
+            if t >= impact - 80.0 {
+                pixel(mut m, x - 4.0, y + 20.0, 8.0, h - y - 48.0, BLOOD, 0.36)
+                pixel(mut m, x - 1.0, y + 20.0, 2.0, h - y - 48.0, INK, 1.0)
+            }
+        } else if t < impact + 170.0 {
+            let d = (t - impact) / 170.0
+            for j in 0..8 {
+                let a = j.to_f32() * 0.785398
+                let r = 6.0 + 19.0 * d
+                pixel(mut m, x + std.f32.cos(a) * r, y + 10.0 + std.f32.sin(a) * r, 4.0, 4.0, GOLD, 1.0 - d)
+            }
+        }
+    }
+    draw_sprite(mut m, "cannon", cannon, h - 32.0, 4.0)
+    pixel(mut m, cannon - 24.0, h - 4.0, 48.0, 3.0, BLOOD, 1.0)
+    m
+}
+
+test "firewall burst is bounded at desktop and narrow widths" {
+    let batch: Vec<str> = []
+    for _ in 0..500 { batch.push("adult") }
+    for w in [320.0f32, 1200.0] {
+        for ms in [0u64, 740u64, 1100u64, 1980u64] {
+            let m = defense_mesh(batch, ms, w, 174.0)
+            assert m.len() > 0 && m.len() < 131072 && m.len() % 36 == 0
+        }
+    }
+}
+
+// The native window consumes the same triangles as the browser.
+priv fn paint_defense(mut c: ui.canvas.Ctx, batch: Vec<str>, ms: u64, w: f32) {
+    let m = defense_mesh(batch, ms, w, 174.0)
+    let i: u64 = 0
+    while i + 18 <= m.len() {
+        let a = ui.canvas.Pt { x: m[i], y: m[i+1] }
+        let b = ui.canvas.Pt { x: m[i+6], y: m[i+7] }
+        let d = ui.canvas.Pt { x: m[i+12], y: m[i+13] }
+        let color = ui.Color.srgb((255.0 * m[i+2]).to_u8(), (255.0 * m[i+3]).to_u8(), (255.0 * m[i+4]).to_u8(), m[i+5])
+        c.tri(a, b, d, color, color, color, 0)
+        i += 18
+    }
+}

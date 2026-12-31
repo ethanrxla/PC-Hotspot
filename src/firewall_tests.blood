@@ -1,0 +1,144 @@
+namespace hotspot
+
+priv fn sample_rule(kind: str, value: str) -> FirewallRule {
+    FirewallRule { id: 1, kind: kind.clone(), value: value.clone(), allow: false, enabled: true, mac: "" }
+}
+
+priv fn fw_test(f: Firewall, mac: str, p: Packet, route: str) -> Action {
+    let s = Score {}
+    firewall_action(f, mut s, mac, p, DevicePolicy {}, route, Lists {})
+}
+
+test "firewall transport order and scope for TCP UDP port IPv4 and IPv6 CIDR" {
+    let f = empty_firewall()
+    for rule in [sample_rule("protocol", "TCP"), sample_rule("protocol", "UDP"), sample_rule("port", "443"),
+        sample_rule("ip", "198.51.100.9"), sample_rule("ip", "198.51.100.0/24"),
+        sample_rule("ip", "2001:db8::1"), sample_rule("ip", "2001:db8::/48")] {
+        let p = test_packet(443)
+        if rule.value.contains(":") { p.key.dst = "2001:db8::1" }
+        if rule.value == "UDP" { p.proto = 17; p.key.port = 8000 }
+        let first = rule.clone()
+        first.mac = "one"
+        first.allow = true
+        f.rules = [first, rule.clone()]
+        assert !(fw_test(f, "one", p, "normal") is .Stop(_))
+        assert fw_test(f, "two", p, "normal") is .Stop("own-1")
+        f.rules[0].enabled = false
+        assert fw_test(f, "one", p, "normal") is .Stop("own-1")
+        if rule.kind == "ip" {
+            p.key.dst = "203.0.113.1"
+            assert fw_test(f, "one", p, "normal") is .Tls
+        }
+    }
+}
+
+test "cut-off precedes exceptions on all routes and control always wins" {
+    let f = empty_firewall()
+    f.cut = ["one"]
+    let p = test_packet(443)
+    p.key.dst = "100.64.0.7"
+    for route in ["normal", "tor", "wg:test", "portal"] {
+        assert fw_test(f, "one", p, route) is .Stop("cut")
+        assert fw_test(f, "two", p, route) is .Pass
+        assert fw_test(f, "one", test_packet(9090), route) is .Stop("control")
+    }
+}
+
+test "transport allows retain inspection portal tunnel routing and essential services" {
+    let f = empty_firewall()
+    f.rules = [sample_rule("protocol", "TCP")]
+    f.rules[0].allow = true
+    assert fw_test(f, "one", test_packet(9090), "normal") is .Stop("control")
+    assert fw_test(f, "one", test_packet(443), "portal") is .Stop("portal")
+    assert fw_test(f, "one", test_packet(443), "tor") is .Tor
+    assert fw_test(f, "one", test_packet(443), "wg:test") is .Tls
+    assert wg_steer("wg:test", test_packet(443), Lists {})
+    assert fw_test(f, "one", test_packet(443), "normal") is .Tls
+    f.rules[0].allow = false
+    let p = test_packet(80)
+    p.key.dst = GATEWAY_IP
+    assert fw_test(f, "one", p, "normal") is .Portal
+    p.key.port = 53
+    assert fw_test(f, "one", p, "normal") is .Dns
+    p.proto = 17
+    p.key.sport = 68
+    p.key.port = 67
+    f.rules[0].value = "UDP"
+    assert fw_test(f, "one", p, "normal") is .Pass
+}
+
+test "site suffix order and revision revoke approved TLS" {
+    let f = empty_firewall()
+    let s = Score {}
+    let a = sample_rule("site", "example.net")
+    a.allow = true
+    a.mac = "one"
+    f.rules = [a, sample_rule("site", "example.net")]
+    let d = Decision { blocked: true, rule: "strict" }
+    assert !firewall_name(f, mut s, "one", "www.example.net", d).blocked
+    assert firewall_name(f, mut s, "two", "www.example.net", Decision { rule: "default" }).blocked
+    assert site_rule(f, "one", "notexample.net").is_none()
+    let streams: Vec<Stream> = [Stream { key: test_packet(443).key, mac: "two", layer: 0, index: 0, next: 1, seen: 1, allowed: true }]
+    revoke_streams(mut streams, f)
+    assert streams.is_empty()
+}
+
+test "damaged or deleted rules retain last good snapshot and surface error" {
+    provide { std.sys.MemFs } {
+        let f = Firewall { revision: 1, rules: [sample_rule("port", "80")], cut: [] }
+        assert valid_firewall(f)
+        store_json("firewall-good.json", f)?
+        assert firewall_view(".").score.damaged
+        std.sys.Fs.write_atomic("firewall.json", "{")?
+        let view = firewall_view(".")
+        assert view.score.damaged && view.config == f
+        f.rules[0].value = "65536"
+        assert parse_firewall(std.json.encode(f)).is_none()
+        assert parse_firewall("{}").is_none()
+    }
+}
+
+test "firewall GET and POST share the local admin gate" {
+    for method in ["GET", "POST"] {
+        let h = AdminHeaders { host: "127.0.0.1:9090" }
+        assert !admin_access(h, method, "")
+        h.auth = "Bearer $method"
+        assert admin_access(h, method, "")
+        h.origin = "https://example.org"
+        assert !admin_access(h, method, "")
+    }
+}
+
+test "local score rollover keeps the high and caps only the display" {
+    let s = Score {}
+    score_day(mut s, 20261231)
+    for _ in 0..100 { score_event(mut s, Decision { blocked: true, rule: "cut" }) }
+    assert s.today == 100 && s.recent.len() == 12 && s.high == 100
+    let restored = std.json.decode<Score>(std.json.encode(s)) ?? Score {}
+    score_day(mut restored, 20270101)
+    assert restored.today == 0 && restored.high == 100 && restored.hits.is_empty()
+}
+
+test "Windows projection covers both address families and omits unrepresentable exceptions" {
+    let mac = "02"
+    for _ in 0..5 { mac.push(":00") }
+    let clients: Vec<Client> = [Client { mac: mac.clone(), hostname: "", vendor: "", ip: "192.0.2.8", ipv6: ["2001:db8::1"] }]
+    let f = empty_firewall()
+    f.rules = [sample_rule("ip", "198.51.100.0/24"), sample_rule("ip", "2001:db8::/32")]
+    assert forwarding_plan(clients, f) == "2001:db8::1 -2001:db8::/32\n192.0.2.8 -198.51.100.0/24\n"
+    f.rules[0].kind = "port"
+    f.rules[0].allow = true
+    f.rules[0].value = "80"
+    assert forwarding_plan(clients, f).is_empty()
+    f.cut = [mac]
+    assert forwarding_plan(clients, f) == "2001:db8::1 !\n192.0.2.8 !\n"
+}
+
+test "site rules still inspect names when built-in protections are off" {
+    let f = empty_firewall()
+    let score = Score {}
+    f.rules = [sample_rule("site", "example.org")]
+    let off = DevicePolicy { mode: "off" }
+    assert firewall_action(f, mut score, "one", test_packet(443), off, "normal", Lists {}) is .Tls
+    assert firewall_action(f, mut score, "one", test_packet(53), off, "normal", Lists {}) is .Dns
+}
