@@ -15,6 +15,7 @@ priv extern service Divert {
     fn guard(clients: [u8], exempt: [u8]) -> u32 = "pc_guard"
     fn rss() -> u64 = "pc_rss"
     fn pid() -> u32 = "pc_pid"
+    fn retry_delay() = "pc_retry_delay"
     fn watch() -> i32 = "pc_watch"
     fn open(dry: i32, network: std.ffi.CStr, forward: std.ffi.CStr) -> u32 = "pc_open"
     fn close() = "pc_close"

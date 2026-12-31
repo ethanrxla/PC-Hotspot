@@ -95,3 +95,15 @@ priv fn expire(mut streams: Vec<Stream>, now: u64) {
         if now > streams[i].seen + limit { let _ = streams.swap_remove(i) ?? return }
     }
 }
+
+priv fn stream_room(streams: Vec<Stream>, mac: str) -> bool {
+    if streams.len() >= 2048 { return false }
+    let used: u64 = 0
+    for s in streams {
+        if s.mac == mac {
+            used += 1
+            if used >= 256 { return false }
+        }
+    }
+    true
+}

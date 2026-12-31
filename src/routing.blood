@@ -65,7 +65,7 @@ priv fn route_available(route: str, options: RouteOptions) -> bool {
     false
 }
 
-// Saved choice beats the default. An unidentified device (no MAC yet) gets the default.
+// Saved choice beats the default. The caller gates unidentified leases separately.
 priv fn effective_route(saved: str, fallback: str, options: RouteOptions) -> str {
     let route = if saved.is_empty() { fallback.clone() } else { saved.clone() }
     if route == "vpn" { route = canonical_route(route, options) }
@@ -160,7 +160,34 @@ priv fn header(head: str, name: str) -> str {
     ""
 }
 
+priv struct Ticket { mac: str, ip: str, value: str, until: u64 }
+
+priv fn ticket_for(tickets: Vec<Ticket>, mac: str, ip: str, now: u64) -> str {
+    for t in tickets {
+        if t.mac == mac && t.ip == ip && now < t.until { return t.value.clone() }
+    }
+    ""
+}
+
+priv fn consume_ticket(mut tickets: Vec<Ticket>, nonce: str) -> bool {
+    for i in 0..tickets.len() {
+        if tickets[i].value == nonce { return (try tickets.swap_remove(i)).is_ok() }
+    }
+    false
+}
+
+priv fn prune_tickets(mut tickets: Vec<Ticket>, clients: Vec<Client>, now: u64) {
+    let i = tickets.len()
+    while i > 0 {
+        i -= 1
+        if now >= tickets[i].until || identity(clients, tickets[i].ip) != tickets[i].mac {
+            let _ = tickets.swap_remove(i) ?? return
+        }
+    }
+}
+
 priv struct PortalView {
+    nonce: str = ""
     mac: str
     ssid: str = ""
     route: str = ""
@@ -172,6 +199,7 @@ priv struct PortalReply { response: Vec<u8>, choice: str = "" }
 priv fn http_response(status: str, extra: str, body: str) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str("HTTP/1.1 $status\r\n")
+    out.push_str("Content-Security-Policy: frame-ancestors 'none'; form-action 'self'\r\nX-Frame-Options: DENY\r\n")
     out.push_str(extra)
     if !body.is_empty() { out.push_str("Content-Type: text/html; charset=utf-8\r\n") }
     out.push_str("Content-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
@@ -203,6 +231,11 @@ priv fn portal_http(request: [u8], view: PortalView) -> PortalReply {
         let body_at = end + 4
         let body = if body_at <= request.len() { std.text.from_utf8_slice(request[body_at..]) ?? "" } else { "" }
         let form = http.Form.parse(body)
+        let origin = header(head, "origin")
+        if view.nonce.is_empty() || (http.Form.get_cloned(form, "nonce") ?? "") != view.nonce ||
+            (!origin.is_empty() && origin != "http://$GATEWAY_IP" && origin != "http://$GATEWAY_IP:80") {
+            return PortalReply { response: http_response("403 Forbidden", "", page_wait()) }
+        }
         let mode = http.Form.get_cloned(form, "mode") ?? ""
         let place = http.Form.get_cloned(form, "place") ?? ""
         if mode == "vpn" && !place.is_empty() { mode = "wg:$place" }
@@ -219,7 +252,8 @@ priv fn portal_http(request: [u8], view: PortalView) -> PortalReply {
         return PortalReply { response: http_response("405 Method Not Allowed", "Allow: GET, POST\r\n", "") }
     }
     if path == "/portal" || path == "/" {
-        return PortalReply { response: http_response("200 OK", "", page_portal(view, "")) }
+        let body = if view.nonce.is_empty() { page_wait() } else { page_portal(view, "") }
+        return PortalReply { response: http_response("200 OK", "", body) }
     }
     PortalReply { response: redirect_to_portal() }
 }
@@ -320,7 +354,7 @@ priv fn page_portal(view: PortalView, note: str) -> str {
         body.push("<p class=\"note\">WireGuard paused. ${esc(wg_reason(current, view.options))}</p>")
     }
     if !note.is_empty() { body.push("<p class=\"note\">${esc(note)}</p>\n") }
-    body.push("<form method=\"POST\" action=\"/portal/choose\">\n")
+    body.push("<form method=\"POST\" action=\"/portal/choose\"><input type=\"hidden\" name=\"nonce\" value=\"${view.nonce}\">\n")
     body.push(option_html("normal", "normal", "Direct \u{2014} No VPN", "Connect directly to the internet. Fastest speed.", true, current == "normal"))
     if view.options.wg.is_empty() {
         body.push(option_html("vpn", "vpn", "WireGuard VPN", view.options.wg_note, false, false))
@@ -367,6 +401,8 @@ priv fn routing_request(mut req: http.Request, root: str, win: str) -> http.Resp
                 let why = if route == "tor" { options.tor_note.clone() } else { wg_reason(route, options) }
                 return http.Response.json(409, why)
             }
+            let guard = std.sys.Fs.lock_path_within("$root/profiles.json", std.time.millis(250)) ?? return http.Response.json(503, "profiles busy")
+            defer std.sys.Fs.Lock.release(move guard)
             let .Some(profiles) = profiles_at(root) else { return http.Response.json(500, "cannot read profiles") }
             if !set_route(mut profiles, input.mac, route) { return http.Response.json(400, "invalid device") }
             store_json("$root/profiles.json", profiles) ?? return http.Response.json(500, "cannot save profiles")

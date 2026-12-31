@@ -261,3 +261,10 @@ pub fn read_surface_surfaces(id: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
     let _ = std.hot.try_box_put(id, move b)
     count
 }
+
+@export("dashboard_idle")
+pub fn dashboard_idle(id: u64) {
+    let .Some(b) = std.hot.try_box_take<Browser>(id) else { return }
+    if !b.state.polling { poll_dashboard(mut b.state) }
+    let _ = std.hot.try_box_put(id, move b)
+}

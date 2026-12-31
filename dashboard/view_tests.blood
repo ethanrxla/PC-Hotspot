@@ -177,3 +177,15 @@ test "throughput series, axis and WebGL2 mesh come from Blood" {
     for k in 0..5 { assert glsl(k.to_u32()).starts_with("#version 300 es") }
     assert glsl(1).contains("u_time") && glsl(9).is_empty()
 }
+
+test "remembered login refreshes again on tick without typed token" {
+    let s = State {}
+    boot(mut s, "")
+    let .Some(probe) = take(mut s) else { assert false; return }
+    receive(mut s, probe.id, 200, "{}")
+    let .Some(first) = take(mut s) else { assert false; return }
+    receive(mut s, first.id, 200, std.json.encode(demo_data()))
+    let _ = on(mut s, .Tick, ui.Cmds.new<Msg>())
+    let .Some(next) = take(mut s) else { assert false; return }
+    assert next.path == "dashboard" && next.token.is_empty()
+}

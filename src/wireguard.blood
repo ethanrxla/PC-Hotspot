@@ -27,16 +27,11 @@ priv struct WgTunnel {
     flows: Vec<WgFlow> = []
 }
 
-// A missing default profile must not send DNS to the portal resolver.
-// A temporary IPv6 address can precede its lease in the device snapshot.
-priv fn wg_device_route(e: Engine, mac: str, p: Packet) -> str {
+// Only positively identified clients may inherit a network default.
+priv fn wg_device_route(e: Engine, mac: str, _p: Packet) -> str {
+    if mac.is_empty() { return "unresolved" }
     let saved = saved_route(e.profiles, mac)
     if saved.is_empty() && e.new_devices == "vpn" && e.options.wg.is_empty() { return "wg:" }
-    if mac.is_empty() && p.key.src.contains(":") && p.proto != 58 {
-        for profile in e.profiles {
-            if profile.route.starts_with("wg:") { return "wg:" }
-        }
-    }
     effective_route(saved, e.new_devices, e.options)
 }
 
@@ -44,12 +39,11 @@ priv fn wg_dhcp(p: Packet) -> bool {
     p.proto == 17 && p.key.sport == 68 && p.key.port == 67 && (p.key.dst == GATEWAY_IP || p.key.dst == "255.255.255.255")
 }
 
-// Tailscale's own servers and nearby devices are reached directly. Its peer
-// traffic to any other address uses the tunnel, because the leak guard blocks
-// everything else a tunnelled device sends through the uplink.
+// Tailscale's own servers are reached directly. Its peer traffic uses the
+// tunnel, because the leak guard blocks everything else a tunnelled device
+// sends through the uplink.
 priv fn wg_steer(route: str, p: Packet, lists: Lists) -> bool {
-    route.starts_with("wg:") && !tailscale_dst(p.key.dst) && !(tailscale(p) && ip4_private(p.key.dst)) &&
-        !wg_dhcp(p) && ip_rule(lists.derp, p.key.dst).is_empty()
+    route.starts_with("wg:") && !ts_service(p, lists) && !wg_dhcp(p)
 }
 
 // Four bytes, or none when the text is not an IPv4 address.
@@ -66,12 +60,6 @@ priv fn ip4_bytes(text: str) -> Vec<u8> {
     }
     if at != text.len() + 1 { return [] }
     out
-}
-
-priv fn ip4_private(text: str) -> bool {
-    let b = ip4_bytes(text)
-    if b.is_empty() { return false }
-    b[0] == 10 || (b[0] == 192 && b[1] == 168) || (b[0] == 172 && b[1] >= 16 && b[1] < 32)
 }
 
 // Stop Windows from sending a second copy of tunnelled devices' packets.
@@ -225,7 +213,9 @@ priv fn wg_port(mut t: WgTunnel, p: Packet, mac: str, client: u32, now: u64, mov
         }
         if p.proto == 6 && p.flags & 2 == 0 { return 0 }
     }
-    if t.flows.len() >= 4096 { return 0 }
+    let used: u64 = 0
+    for flow in t.flows { if flow.mac == mac { used += 1 } }
+    if used >= 512 || t.flows.len() >= 4096 { return 0 }
     let port = t.next
     t.next = if port == 65535 { 16384 } else { port + 1 }
     for f in t.flows { if f.port == port { return 0 } }

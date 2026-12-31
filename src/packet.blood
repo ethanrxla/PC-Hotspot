@@ -72,19 +72,15 @@ priv fn packet(data: [u8]) -> Option<Packet> {
 
 priv enum Action { Pass, Stop(str), Dns, Tls, Portal, Tor }
 
-// Tailscale always works, even with VPN blocking on: its CGNAT and ULA
-// tailnet ranges, its own 192.200.0.0/24 services and direct WireGuard
-// on UDP 41641. DERP relays sit on ordinary hosting ranges, which are no
-// longer blocked wholesale.
-priv fn tailscale(p: Packet) -> bool {
-    // A source port alone must not exempt public DNS, encrypted DNS or web
-    // traffic from the device policy and the selected tunnel.
-    if p.proto == 17 && (p.key.port == 3478 || p.key.port == 41641 ||
-        (p.key.sport == 41641 && p.key.port != 53 && p.key.port != 853 && p.key.port != 443)) { return true }
-    tailscale_dst(p.key.dst)
+// No authenticated public peer directory is available here. Direct UDP
+// follows ordinary policy. Restricted routes can still use listed relays.
+priv fn ts_service(p: Packet, lists: Lists) -> bool {
+    tailscale(p) || (((p.proto == 6 && (p.key.port == 443 || p.key.port == 80)) ||
+        (p.proto == 17 && p.key.port == 3478)) && !ip_rule(lists.derp, p.key.dst).is_empty())
 }
 
-priv fn tailscale_dst(dst: str) -> bool {
+priv fn tailscale(p: Packet) -> bool {
+    let dst = p.key.dst
     if dst.starts_with("192.200.0.") || dst.starts_with("fd7a:115c:a1e0:") { return true }
     if !dst.starts_with("100.") { return false }
     let rest = dst[4..]
@@ -98,8 +94,12 @@ priv fn tailscale_dst(dst: str) -> bool {
 // not picked a route only reaches DNS, DHCP, neighbour discovery and the page.
 priv fn route_classify(p: Packet, device: DevicePolicy, route: str, lists: Lists) -> Action {
     if p.key.port == 9090 { return .Stop("control") }
-    if tailscale(p) || !ip_rule(lists.derp, p.key.dst).is_empty() { return .Pass }
+    if ts_service(p, lists) { return .Pass }
     if p.proto == 6 && p.key.port == 80 && p.key.dst == GATEWAY_IP { return .Portal }
+    if route == "unresolved" {
+        if wg_dhcp(p) { return .Pass }
+        return .Stop("portal")
+    }
     if route.starts_with("wg:") {
         if wg_dhcp(p) { return .Pass }
         if p.key.src.contains(":") || (p.proto != 6 && p.proto != 17 && p.proto != 1) { return .Stop("wg-unsupported") }

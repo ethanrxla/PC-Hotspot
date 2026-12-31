@@ -257,6 +257,7 @@ UINT64 pc_rss(void) {
 }
 DWORD pc_pid(void) { return GetCurrentProcessId(); }
 
+void pc_retry_delay(void) { Sleep(500); }
 static HANDLE monitor;
 BOOL pc_watch(void) {
     if (monitor) return WaitForSingleObject(monitor, 0) == WAIT_TIMEOUT;
@@ -264,7 +265,8 @@ BOOL pc_watch(void) {
     UINT n = GetSystemDirectoryW(exe, MAX_PATH);
     if (!n || n >= MAX_PATH - 48) return FALSE;
     wcscat(exe, L"\\WindowsPowerShell\\v1.0\\powershell.exe");
-    swprintf(cmd, 2*MAX_PATH, L"\"%ls\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\\watchdog.ps1 -EnginePid %lu", exe, pc_pid());
+    swprintf(cmd, 2*MAX_PATH, L"\"%ls\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\\watchdog.ps1 -EnginePid %lu -Network %llu -Forward %llu", exe, pc_pid(),
+             (UINT64)slot[0].handle, (UINT64)slot[1].handle);
     PROCESS_INFORMATION pi;
     STARTUPINFOW si = {.cb = sizeof(si)};
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return FALSE;
