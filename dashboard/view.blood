@@ -1,0 +1,260 @@
+namespace dashboard
+
+// Blood-red theme. On the web (glass) surfaces are translucent over the WebGL2 background.
+priv const INK: u32 = 0xf6e7e8
+priv const MUTED: u32 = 0xc3a4a8
+priv const BLOOD: u32 = 0xff2b3f
+priv const EMBER: u32 = 0xff6a5c
+priv const SAFE: u32 = 0x6fd4a0
+priv const GOLD: u32 = 0xf2b45e
+priv const PLUM: u32 = 0xd59bff
+priv const PINK: u32 = 0xff86a6
+priv const RX_INK: u32 = 0xff2b3f
+priv const TX_INK: u32 = 0xffa996
+priv const VOID: u32 = 0x090304
+priv const SIDE: u32 = 0x12060a
+priv const CARD: u32 = 0x1c0a0e
+priv const WELL: u32 = 0x0d0406
+priv const EDGE: u32 = 0x45202a
+priv const BTN: u32 = 0x2b0f15
+priv const BTN_HOT: u32 = 0x4d121c
+priv const BTN_ON: u32 = 0x7a0c1c
+
+priv fn rgb(n: u32) -> ui.Color { ui.Color.from_rgb(n, 1.0) }
+priv fn tone(glass: bool, n: u32, a: f32) -> ui.Color { ui.Color.from_rgb(n, if glass { a } else { 1.0 }) }
+priv fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+// The browser host measures text with Blood's outline metrics, which run a little narrower than
+// the canvas fonts for bold text and symbols. A trailing en space keeps hugging text unclipped.
+priv fn fit(text: str) -> str { "$text\u{2002}" }
+
+priv fn txt(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { color: .Some(rgb(color)), font: font(size, face) })
+    v.text(key, fit(text), st)
+}
+
+// Lines of a paragraph, broken by hand: single-line text does not wrap in the browser host.
+priv fn lines(mut v: ui.View<Msg>, key: str, text: [str], size: f32, color: u32) {
+    v.col(key, ui.Box { gap: 3.0 }) { mut v =>
+        for i in 0..text.len() { txt(mut v, "l$i", text[i], size, ui.FACE_REGULAR, color) }
+    }
+}
+
+// A table cell or fixed column: w <= 0 fills the remaining width.
+priv fn cell(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { color: .Some(rgb(color)), font: font(size, face) })
+    v.text_box(key, text, if w > 0.0 { .Fixed(w) } else { .Fill }, .Hug, st)
+}
+
+priv fn caps(mut v: ui.View<Msg>, key: str, text: str) { txt(mut v, key, text, 11.0, ui.FACE_SEMIBOLD, MUTED) }
+
+// kind 0 outline, 1 primary blood, 2 selected pill, 3 quiet pill
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, kind: u8, move msg: Msg) {
+    let fill = match kind { 1 => BTN_ON, 2 => BTN_ON, _ => BTN }
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(fill)), hover_bg: .Some(rgb(if kind == 1 || kind == 2 { 0x9a1024 } else { BTN_HOT })), pressed_bg: .Some(rgb(0xa8142b))
+        border_w: 1.0, border: .Some(rgb(if kind == 1 || kind == 2 { BLOOD } else { EDGE }))
+        radius: if kind >= 2 { 16.0 } else { 8.0 }, pad: ui.Insets.xy(if kind >= 2 { 12.0 } else { 14.0 }, if kind >= 2 { 6.0 } else { 8.0 })
+        color: .Some(rgb(if kind == 3 { MUTED } else { INK })), font: font(13.0, if kind == 1 { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    })
+    v.button_styled(key, fit(label), st, move msg)
+}
+
+priv fn wide_button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if primary { BTN_ON } else { BTN })), hover_bg: .Some(rgb(if primary { 0x9a1024 } else { BTN_HOT }))
+        border_w: 1.0, border: .Some(rgb(if primary { BLOOD } else { EDGE })), radius: 8.0, pad: ui.Insets.xy(14.0, 10.0)
+        color: .Some(rgb(INK)), font: font(13.5, if primary { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        text_align: .Some(if primary { .Center } else { .Left })
+    })
+    v.button_box(key, label, .Fill, .Hug, st, move msg)
+}
+
+priv fn badge(mut v: ui.View<Msg>, key: str, label: str, color: u32) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(color, 0.16)), border_w: 1.0, border: .Some(ui.Color.from_rgb(color, 0.45)), radius: 5.0 })
+    v.row(key, ui.Box { w: .Hug, style: st, pad: ui.Insets.xy(8.0, 3.0) }) { mut v =>
+        txt(mut v, "t", label, 11.5, ui.FACE_BOLD, color)
+    }
+}
+
+priv fn radio(mut v: ui.View<Msg>, key: str, on: bool) {
+    let ring = v.style(ui.Style { radius: 8.0, border_w: 1.5, border: .Some(rgb(if on { BLOOD } else { MUTED })) })
+    let fill = v.style(ui.Style { bg: .Some(rgb(BLOOD)), radius: 4.0 })
+    v.row(key, ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: ring, align: .Center, justify: .Center }) { mut v =>
+        if on { v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: fill }) }
+    }
+}
+
+priv fn dot(mut v: ui.View<Msg>, key: str, color: u32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(color)), radius: 4.0 })
+    v.rect(key, ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: st })
+}
+
+priv fn divider(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(EDGE, 0.8)) })
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st })
+}
+
+priv fn card_style(mut v: ui.View<Msg>, glass: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(tone(glass, CARD, 0.80)), radius: 12.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(EDGE, 0.9)) })
+}
+
+priv fn card_head(mut v: ui.View<Msg>, title: str) {
+    v.row("head", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 14.0) }) { mut v =>
+        txt(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, INK)
+    }
+    divider(mut v, "rule")
+}
+
+priv fn field_style(mut v: ui.View<Msg>, glass: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(tone(glass, WELL, 0.92)), border_w: 1.0, border: .Some(rgb(EDGE)), hover_border: .Some(rgb(BTN_ON))
+        pressed_border: .Some(rgb(BLOOD)), radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), color: .Some(rgb(INK)), caret_ink: .Some(rgb(BLOOD))
+        font: font(13.5, ui.FACE_REGULAR)
+    })
+}
+
+priv fn readonly(mut v: ui.View<Msg>, key: str, text: str, glass: bool) {
+    let st = v.style(ui.Style { bg: .Some(tone(glass, WELL, 0.55)), border_w: 1.0, border: .Some(ui.Color.from_rgb(EDGE, 0.6)), radius: 8.0 })
+    v.row(key, ui.Box { style: st, pad: ui.Insets.xy(10.0, 9.0) }) { mut v => txt(mut v, "t", text, 13.5, ui.FACE_REGULAR, MUTED) }
+}
+
+priv struct Tile { label: str, value: str, sub: str = "", color: u32 = INK, size: f32 = 28.0 }
+
+priv fn tile(mut v: ui.View<Msg>, glass: bool, key: str, t: Tile) {
+    let st = card_style(mut v, glass)
+    v.col(key, ui.Box { gap: 6.0, style: st, pad: ui.Insets.xy(22.0, 18.0) }) { mut v =>
+        caps(mut v, "label", t.label)
+        txt(mut v, "value", t.value, t.size, ui.FACE_BOLD, t.color)
+        if !t.sub.is_empty() { txt(mut v, "sub", t.sub, 12.5, ui.FACE_REGULAR, MUTED) }
+    }
+}
+
+priv fn kv(mut v: ui.View<Msg>, ix: u64, key: str, value: str, color: u32) {
+    v.row_ix(ix, ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+        cell(mut v, "k", key, 140.0, 13.5, ui.FACE_REGULAR, MUTED)
+        cell(mut v, "v", value, 0.0, 13.5, ui.FACE_MEDIUM, color)
+    }
+}
+
+priv fn page_head(mut v: ui.View<Msg>, title: str, sub: str) {
+    v.col("pagehead", ui.Box { gap: 4.0 }) { mut v =>
+        txt(mut v, "title", title, 26.0, ui.FACE_BOLD, INK)
+        if !sub.is_empty() { txt(mut v, "sub", sub, 13.0, ui.FACE_REGULAR, MUTED) }
+    }
+}
+
+priv fn route_color(route: str) -> u32 {
+    if route.starts_with("wg:") { return PINK }
+    match route {
+        "portal" => GOLD
+        "tor" => PLUM
+        "vpn" => PINK
+        _ => SAFE
+    }
+}
+
+priv fn route_name(route: str) -> str {
+    if route.starts_with("wg:") { return route[3..].clone() }
+    match route {
+        "portal" => "Portal"
+        "tor" => "Tor"
+        "vpn" => "VPN"
+        _ => "Normal"
+    }
+}
+
+priv fn kind_color(label: str) -> u32 {
+    match label {
+        "DNS" => GOLD
+        "HTTPS" => PINK
+        "HTTP" => EMBER
+        _ => PLUM
+    }
+}
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(tone(s.glass, SIDE, 0.72)), border_w: 0.0 })
+    v.col("nav", ui.Box { w: .Fixed(232.0), h: .Fill, gap: 4.0, style: side, pad: ui.Insets { left: 16.0, top: 26.0, right: 16.0, bottom: 20.0 } }) { mut v =>
+        v.row("brand", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+            txt(mut v, "mark", "((\u{25CF}))", 15.0, ui.FACE_BOLD, BLOOD)
+            txt(mut v, "name", "PC-Hotspot", 19.0, ui.FACE_BOLD, INK)
+        }
+        v.row("lab", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 18.0 } }) { mut v =>
+            txt(mut v, "t", "Lab Network", 12.5, ui.FACE_MEDIUM, MUTED)
+        }
+        let pages = ["Overview", "Devices", "Traffic", "Requests", "Network", "Routing"]
+        let labels = ["Overview", "Devices", "Traffic", "Requests", "Network Settings", "Routing Settings"]
+        let icons = ["\u{25A6}", "\u{25AD}", "\u{223F}", "\u{25CE}", "\u{2699}", "\u{2261}"]
+        for i in 0..pages.len() {
+            let on = s.page == pages[i]
+            let st = v.style(ui.Style {
+                bg: .Some(if on { ui.Color.from_rgb(BTN_ON, 0.55) } else { ui.Color.clear() }), hover_bg: .Some(ui.Color.from_rgb(BTN_HOT, 0.7))
+                radius: 8.0, pad: ui.Insets.xy(12.0, 10.0), text_align: .Some(.Left)
+                color: .Some(rgb(if on { INK } else { MUTED })), font: font(14.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                border_w: if on { 1.0 } else { 0.0 }, border: .Some(ui.Color.from_rgb(BLOOD, 0.5))
+            })
+            v.button_box(pages[i], "${icons[i]}   ${labels[i]}", .Fill, .Hug, st, .Page(pages[i].clone()))
+        }
+        v.space()
+        v.row("engine", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+            dot(mut v, "dot", if s.online { SAFE } else { BLOOD })
+            txt(mut v, "t", if s.online { "Engine online" } else { "Engine offline" }, 12.5, ui.FACE_MEDIUM, MUTED)
+        }
+        if s.demo {
+            v.row("demo", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v => badge(mut v, "b", "DEMO DATA", EMBER) }
+        }
+        v.row("addr", ui.Box { pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+            txt(mut v, "t", "127.0.0.1:9090", 11.5, ui.FACE_MONO, MUTED)
+        }
+    }
+}
+
+priv fn scrollbar(s: State, mut v: ui.View<Msg>) {
+    let bar = s.bar
+    let track = v.style(ui.Style { bg: .Some(tone(s.glass, SIDE, 0.55)) })
+    v.col("bar", ui.Box { w: .Fixed(BAR_W), h: .Fill, align: .Center, style: track }) { mut v =>
+        if bar_shown(bar) {
+            let color = if bar.held || bar.hot { BLOOD } else { BTN_ON }
+            let thumb = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(color, 1.0)), radius: 4.0 })
+            v.rect("gap", ui.Box { w: .Fixed(8.0), h: .Fixed(bar_thumb_y(bar)) })
+            v.rect("thumb", ui.Box { style: thumb, w: .Fixed(8.0), h: .Fixed(bar_thumb_h(bar)) })
+        }
+    }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(tone(s.glass, VOID, 0.0)) })
+    if s.page == "Login" || s.page == "Portal" || s.page == "Done" {
+        v.scroll("root", ui.Box { h: .Fill, style: bg, pad: ui.Insets.xy(24.0, 72.0) }) { mut v =>
+            v.row("center", ui.Box { justify: .Center }) { mut v =>
+                match s.page {
+                    "Login" => login_page(s, mut v)
+                    "Portal" => portal_page(s, mut v)
+                    _ => done_page(s, mut v)
+                }
+            }
+        }
+        return
+    }
+    v.row("root", ui.Box { h: .Fill, style: bg }) { mut v =>
+        sidebar(s, mut v)
+        v.scroll("content", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets { left: 32.0, top: 28.0, right: 32.0, bottom: 40.0 } }) { mut v =>
+            let d = s.data
+            if !s.online && !s.demo { txt(mut v, "offline", "Disconnected from the engine. Showing the last known state.", 14.0, ui.FACE_MEDIUM, BLOOD) }
+            if !d.status.hotspot && !d.status.reason.is_empty() {
+                txt(mut v, "watchdog", "Hotspot off: ${d.status.reason}", 14.0, ui.FACE_MEDIUM, BLOOD)
+            }
+            if !s.notice.is_empty() { txt(mut v, "notice", s.notice, 13.5, ui.FACE_MEDIUM, EMBER) }
+            match s.page {
+                "Devices" => devices_page(s, mut v)
+                "Traffic" => traffic_page(s, mut v)
+                "Requests" => requests_page(s, mut v)
+                "Network" => network_page(s, mut v)
+                "Routing" => routing_page(s, mut v)
+                _ => overview_page(s, mut v)
+            }
+        }
+        scrollbar(s, mut v)
+    }
+}

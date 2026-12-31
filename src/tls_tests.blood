@@ -1,0 +1,39 @@
+namespace hotspot
+
+test "Schannel curl to loopback, split records and ECH marker" {
+    provide { std.sys.Host } {
+        let hello = std.sys.Fs.read("tests/curl-clienthello.bin")?
+        for i in 0..hello.len() { assert inspect_tls(hello[..i]) is .Pending }
+        assert inspect_tls(hello) is .Ready(h) && h.name == "fixture.example" && !h.ech
+        let split = hello.slice(0, 17)
+        split.put_u16_be(3, 12)
+        split.push_bytes(hello[..3])
+        split.push_u16_be((hello.len() - 17).to_u16())
+        split.push_bytes(hello[17..])
+        assert inspect_tls(split) is .Ready(h) && h.name == "fixture.example"
+        // Replace a non-SNI extension type, leaving its wire length unchanged.
+        let offset = 44 + hello[43].to_u64()
+        let p = offset + 2 + hello[offset].to_u64() * 256 + hello[offset + 1].to_u64()
+        let ext = p + 3 + hello[p].to_u64()
+        let next = if hello[ext] == 0 && hello[ext+1] == 0 {
+            ext + 4 + hello[ext+2].to_u64() * 256 + hello[ext+3].to_u64()
+        } else { ext }
+        hello.put_u16_be(next, 0xfe0d)
+        assert inspect_tls(hello) is .Ready(h) && h.ech
+        hello.put_u16_be(next + 2, 65535)
+        assert inspect_tls(hello) is .Rejected
+    }
+}
+
+test "untrusted record and extension lengths" (seed: u64, mut t: std.Tape) {
+    let data: Vec<u8> = [22, 3, 3, 0, 0, 1, 0, 0, 0]
+    for _ in 0..(seed % 12 + t.pick(1024)) { data.push(t.pick(256).to_u8()) }
+    data.put_u16_be(3, (data.len() - 5).to_u16())
+    data.put_u16_be(7, (data.len() - 9).to_u16())
+    // A complete record with a matching handshake length cannot need more bytes.
+    assert match inspect_tls(data) {
+        .Pending => false
+        .Rejected => true
+        .Ready(h) => !h.name.is_empty() && h.name.len() <= 253
+    }
+}

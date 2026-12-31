@@ -1,0 +1,409 @@
+namespace hotspot
+
+/// One IN question. Preserve the client's exact case and EDNS options on the wire.
+pub struct DnsQuery {
+    pub id: u16
+    pub name: str
+    pub kind: u16
+    pub udp_size: u16
+    priv flags: u16
+    priv question: Vec<u8>
+    priv opt: Vec<u8>
+}
+
+priv fn dns_u16(data: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_be(data, at)
+}
+
+// Return the expanded wire name and the offset just beyond its local encoding.
+// Each jump narrows the range to bytes strictly before this name, preventing
+// cycles (including label + backward-pointer loops). Bound work on long chains.
+priv fn dns_name(data: [u8], start: u64) -> Option<(Vec<u8>, u64)> {
+    let at = start
+    let limit = data.len()
+    let resume: u64 = 0
+    let ceiling = start
+    let jumps: u64 = 0
+    let wire: Vec<u8> = []
+    while at < limit {
+        let n = data[at].to_u64()
+        if n == 0 {
+            wire.push(0)
+            return .Some((wire, if resume == 0 { at + 1 } else { resume }))
+        }
+        if n >= 192 {
+            if at + 2 > limit || jumps == 32 { return .None }
+            let target = (dns_u16(data, at) & 0x3fff).to_u64()
+            if target < 12 || target >= ceiling { return .None }
+            if resume == 0 { resume = at + 2 }
+            limit = ceiling
+            ceiling = target
+            at = target
+            jumps += 1
+        } else {
+            if n > 63 || at + 1 + n > limit || wire.len() + 1 + n > 254 {
+                return .None
+            }
+            wire.push_bytes(data[at..at + 1 + n])
+            at += 1 + n
+        }
+    }
+    .None
+}
+
+// Require unambiguous ASCII labels (including punycode and service labels).
+// A literal dot embedded inside a label must never become a policy boundary.
+priv fn dns_text(wire: [u8]) -> Option<str> {
+    let text = ""
+    let at: u64 = 0
+    while at < wire.len() {
+        let n = wire[at].to_u64()
+        if n == 0 { return .Some(text) }
+        at += 1
+        if at + n > wire.len() { return .None }
+        if !text.is_empty() { text.push(".") }
+        for c in wire[at..at + n] {
+            if c >= 'A' && c <= 'Z' {
+                text.push_byte(c + 32)
+            } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+                text.push_byte(c)
+            } else {
+                return .None
+            }
+        }
+        at += n
+    }
+    .None
+}
+
+priv fn dns_target(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if name.len() > 253 { return [] }
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 { return [] }
+        out.push(label.len().to_u8())
+        out.push_bytes(label)
+    }
+    out.push(0)
+    if dns_text(out).is_none() { return [] }
+    out
+}
+
+priv fn dns_options(bytes: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos + 4 <= bytes.len() {
+        pos += 4 + dns_u16(bytes, pos + 2).to_u64()
+    }
+    pos == bytes.len()
+}
+
+pub fn dns_parse(data: [u8]) -> Option<DnsQuery> {
+    if data.len() < 17 || data.len() > 65535 { return .None }
+    let flags = dns_u16(data, 2)
+    let additional = dns_u16(data, 10)
+    if flags & 0xfecf != 0 || dns_u16(data, 4) != 1 || dns_u16(data, 6) != 0 ||
+        dns_u16(data, 8) != 0 || additional > 1 { return .None }
+    let .Some((wire, end)) = dns_name(data, 12) else { return .None }
+    let .Some(name) = dns_text(wire) else { return .None }
+    let at = end + 4
+    if at > data.len() || dns_u16(data, end + 2) != 1 { return .None }
+    let size: u16 = 512
+    if additional == 0 {
+        if at != data.len() { return .None }
+    } else {
+        if at + 11 > data.len() || data[at] != 0 || dns_u16(data, at + 1) != 41 ||
+            dns_u16(data, at + 5) != 0 || at + 11 + dns_u16(data, at + 9).to_u64() != data.len() ||
+            !dns_options(data[at + 11..]) { return .None }
+        size = std.num.clamp(dns_u16(data, at + 3), 512, 1232)
+    }
+    let question: Vec<u8> = []
+    question.push_bytes(data[12..at])
+    let opt: Vec<u8> = []
+    opt.push_bytes(data[at..])
+    .Some(DnsQuery { id: dns_u16(data, 0), name, kind: dns_u16(data, end), udp_size: size, flags, question, opt })
+}
+
+priv fn dns_header(q: DnsQuery, flags: u16, answers: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(q.id)
+    out.push_u16_be(flags)
+    out.push_u16_be(1)
+    out.push_u16_be(answers)
+    out.push_u16_be(0)
+    out.push_u16_be(if q.opt.is_empty() { 0 } else { 1 })
+    out
+}
+
+pub fn dns_forward(q: DnsQuery, target: str) -> Vec<u8> {
+    let out = dns_header(q, q.flags, 0)
+    if target.is_empty() {
+        out.push_bytes(q.question)
+    } else {
+        let wire = dns_target(target)
+        if wire.is_empty() { return [] }
+        out.push_bytes(wire)
+        out.push_u16_be(q.kind)
+        out.push_u16_be(1)
+    }
+    out.push_bytes(q.opt)
+    if out.len() > 65535 { return [] }
+    out
+}
+
+priv fn dns_opt(q: DnsQuery, mut out: Vec<u8>) {
+    if !q.opt.is_empty() {
+        out.push(0)
+        out.push_u16_be(41)
+        out.push_u16_be(q.udp_size)
+        out.push_u32_be((dns_u16(q.opt, 7) & 0x8000).to_u32())
+        out.push_u16_be(0)
+    }
+}
+
+priv fn dns_local(q: DnsQuery, flags: u16, width: u16) -> Vec<u8> {
+    let out = dns_header(q, 0x8080 | (q.flags & 0x0110) | flags, if width == 0 { 0 } else { 1 })
+    out.push_bytes(q.question)
+    if width != 0 {
+        out.push_u16_be(0xc00c)
+        out.push_u16_be(q.kind)
+        out.push_u16_be(1)
+        out.push_u32_be(30)
+        out.push_u16_be(width)
+        for _ in 0..width.to_u64() { out.push(0) }
+    }
+    dns_opt(q, mut out)
+    out
+}
+
+pub fn dns_block(q: DnsQuery, nxdomain: bool) -> Vec<u8> {
+    if nxdomain || (q.kind != 1 && q.kind != 28) { return dns_local(q, 3, 0) }
+    dns_local(q, 0, if q.kind == 1 { 4 } else { 16 })
+}
+
+pub fn dns_empty(q: DnsQuery) -> Vec<u8> { dns_local(q, 0, 0) }
+pub fn dns_fail(q: DnsQuery) -> Vec<u8> { dns_local(q, 2, 0) }
+pub fn dns_truncated(q: DnsQuery) -> Vec<u8> { dns_local(q, 0x0200, 0) }
+
+pub fn dns_frame(data: [u8]) -> Vec<u8> {
+    if data.len() < 12 || data.len() > 65535 { return [] }
+    let out: Vec<u8> = []
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+    out
+}
+
+/// Accept one complete TCP message. Reject trailing bytes or partial prefixes.
+pub fn dns_unframe(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 14 || dns_u16(data, 0).to_u64() + 2 != data.len() { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(data[2..])
+    .Some(out)
+}
+
+priv struct DnsRecord {
+    owner: Vec<u8>
+    section: u64
+    kind: u16
+    class: u16
+    ttl: u32
+    ttl_at: u64
+    rdata: Vec<u8>
+}
+
+priv struct DnsReply {
+    flags: u16
+    name: str
+    kind: u16
+    records: Vec<DnsRecord>
+    has_opt: bool
+    strip: bool
+    ttl: u32
+}
+
+// Expand embedded pointers before moving a record. RFC 3597 section 4
+// specifies that unknown types have opaque, uncompressed RDATA.
+priv fn dns_rdata(data: [u8], start: u64, end: u64, kind: u16) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let size = end - start
+    if (kind == 1 && size != 4) || (kind == 28 && size != 16) { return .None }
+    let names: u64 = match kind {
+        2 | 3 | 4 | 5 | 7 | 8 | 9 | 12 | 15 | 18 | 21 | 33 => 1,
+        6 | 14 | 17 | 26 => 2,
+        _ => 0
+    }
+    if names == 0 {
+        out.push_bytes(data[start..end])
+        return .Some(out)
+    }
+    let prefix: u64 = match kind {
+        15 | 18 | 21 | 26 => 2,
+        33 => 6,
+        _ => 0
+    }
+    let pos = start + prefix
+    if pos > end { return .None }
+    out.push_bytes(data[start..pos])
+    for _ in 0..names {
+        let .Some((name, next)) = dns_name(data, pos) else { return .None }
+        if next > end { return .None }
+        out.push_bytes(name)
+        pos = next
+    }
+    if kind == 6 && pos + 20 == end {
+        out.push_bytes(data[pos..end])
+    } else if pos != end || kind == 6 { return .None }
+    .Some(out)
+}
+
+priv fn dns_hidden(kind: u16, rdata: [u8]) -> bool {
+    if kind == 64 || kind == 65 { return true }
+    if kind == 46 && rdata.len() >= 2 {
+        let covered = dns_u16(rdata, 0)
+        return covered == 64 || covered == 65
+    }
+    false
+}
+
+priv fn dns_reply(data: [u8]) -> Option<DnsReply> {
+    if data.len() < 17 || data.len() > 65535 { return .None }
+    let flags = dns_u16(data, 2)
+    if flags & 0xf840 != 0x8000 || dns_u16(data, 4) != 1 { return .None }
+    let .Some((wire, end)) = dns_name(data, 12) else { return .None }
+    let .Some(name) = dns_text(wire) else { return .None }
+    let pos = end + 4
+    if pos > data.len() || dns_u16(data, end + 2) != 1 { return .None }
+    let kind = dns_u16(data, end)
+    let records: Vec<DnsRecord> = []
+    let has_opt = false
+    let strip = false
+    // Cache positive complete responses only, with a short upper bound.
+    let ttl: u32 = if flags & 0x031f == 0x0100 && dns_u16(data, 6) > 0 { 300 } else { 0 }
+    for section in 0..3 {
+        let count = dns_u16(data, 6 + 2 * section).to_u64()
+        for _ in 0..count {
+            let .Some((owner, at)) = dns_name(data, pos) else { return .None }
+            if at + 10 > data.len() { return .None }
+            let rr = dns_u16(data, at)
+            let class = dns_u16(data, at + 2)
+            let seconds = std.bytes.load_u32_be(data, at + 4)
+            let next = at + 10 + dns_u16(data, at + 8).to_u64()
+            if next > data.len() { return .None }
+            let .Some(rdata) = dns_rdata(data, at + 10, next, rr) else { return .None }
+            if rr == 41 {
+                if section != 2 || owner.len() != 1 || has_opt || !dns_options(rdata) { return .None }
+                has_opt = true
+                if !rdata.is_empty() || seconds != 0 { ttl = 0 }
+            } else {
+                if class != 1 { return .None }
+                if seconds >= 0x80000000 { ttl = 0 }
+                ttl = std.num.min(ttl, seconds)
+            }
+            if dns_hidden(rr, rdata) { strip = true }
+            records.push(DnsRecord { owner, section, kind: rr, class, ttl: seconds, ttl_at: at + 4, rdata })
+            pos = next
+        }
+    }
+    if pos != data.len() { return .None }
+    if strip || kind == 64 || kind == 65 { ttl = 0 }
+    .Some(DnsReply { flags, name, kind, records, has_opt, strip, ttl })
+}
+
+priv fn dns_write_rr(mut out: Vec<u8>, rr: DnsRecord) {
+    out.push_bytes(rr.owner)
+    out.push_u16_be(rr.kind)
+    out.push_u16_be(rr.class)
+    out.push_u32_be(rr.ttl)
+    out.push_u16_be(rr.rdata.len().to_u16())
+    out.push_bytes(rr.rdata)
+}
+
+// An altered packet cannot claim authenticated data. Re-encode names so that
+// removing an RR or changing the question can't invalidate later pointers.
+priv fn dns_rebuild(q: DnsQuery, target: str, reply: DnsReply) -> Option<Vec<u8>> {
+    let out = dns_header(q, reply.flags & 0xfbcf | (q.flags & 0x0010), 0)
+    out.push_bytes(q.question)
+    let counts: [u16; 3] = [0, 0, 0]
+    let rewrite = !target.is_empty()
+    let alias = target.clone()
+    if rewrite && reply.flags & 15 == 0 {
+        let wire = dns_target(target)
+        if wire.is_empty() { return .None }
+        out.push_u16_be(0xc00c)
+        out.push_u16_be(5)
+        out.push_u16_be(1)
+        out.push_u32_be(30)
+        out.push_u16_be(wire.len().to_u16())
+        out.push_bytes(wire)
+        counts[0] = 1
+    }
+    for rr in reply.records {
+        if dns_hidden(rr.kind, rr.rdata) { continue }
+        if rr.kind == 41 {
+            if q.opt.is_empty() { continue }
+        } else if rewrite {
+            // Only expose addresses on the requested SafeSearch CNAME chain.
+            if rr.section != 0 || reply.flags & 15 != 0 { continue }
+            let .Some(owner) = dns_text(rr.owner) else { return .None }
+            if owner != alias { continue }
+            if rr.kind == 5 {
+                let .Some(next) = dns_text(rr.rdata) else { return .None }
+                alias = next
+            } else if (rr.kind != 1 && rr.kind != 28) || (rr.kind != q.kind && q.kind != 255) {
+                continue
+            }
+        }
+        dns_write_rr(mut out, rr)
+        if out.len() > 65535 { return .Some(dns_truncated(q)) }
+        counts[rr.section] += 1
+    }
+    if !reply.has_opt && !q.opt.is_empty() {
+        dns_opt(q, mut out)
+        counts[2] += 1
+    }
+    for i in 0..3 { out.put_u16_be(6 + i * 2, counts[i]) }
+    if out.len() > 65535 { return .Some(dns_truncated(q)) }
+    .Some(out)
+}
+
+pub fn dns_answer(q: DnsQuery, target: str, response: [u8]) -> Option<Vec<u8>> {
+    let .Some(reply) = dns_reply(response) else { return .None }
+    let expected = if target.is_empty() { q.name.clone() } else { target.clone() }
+    if dns_u16(response, 0) != q.id || reply.name != expected || reply.kind != q.kind { return .None }
+    if q.kind == 64 || q.kind == 65 { return .Some(dns_empty(q)) }
+    if reply.flags & 0x0200 != 0 { return .Some(dns_truncated(q)) }
+    if reply.strip || !target.is_empty() || reply.has_opt == q.opt.is_empty() {
+        return dns_rebuild(q, target, reply)
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(response[..12])
+    out.push_bytes(q.question)
+    out.push_bytes(response[12 + q.question.len()..])
+    .Some(out)
+}
+
+/// EDNS options, DNSSEC and nonrecursive queries are transaction-specific.
+pub fn dns_cacheable(q: DnsQuery) -> bool {
+    q.flags == 0x0100 && (q.opt.is_empty() || (q.opt.len() == 11 && dns_u16(q.opt, 7) == 0))
+}
+
+pub fn dns_ttl(response: [u8]) -> u32 {
+    let .Some(reply) = dns_reply(response) else { return 0 }
+    reply.ttl
+}
+
+/// Call only after evaluating current device policy and matching rewrite target.
+pub fn dns_cached(response: [u8], q: DnsQuery, age: u32) -> Option<Vec<u8>> {
+    if !dns_cacheable(q) { return .None }
+    let .Some(reply) = dns_reply(response) else { return .None }
+    if age >= reply.ttl || reply.kind != q.kind || reply.name != q.name ||
+        reply.has_opt == q.opt.is_empty() { return .None }
+    let out: Vec<u8> = []
+    out.push_u16_be(q.id)
+    out.push_bytes(response[2..12])
+    out.push_bytes(q.question)
+    out.push_bytes(response[12 + q.question.len()..])
+    for rr in reply.records {
+        if rr.kind != 41 { out.put_u32_be(rr.ttl_at, rr.ttl - age) }
+    }
+    .Some(out)
+}

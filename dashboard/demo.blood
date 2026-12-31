@@ -1,0 +1,97 @@
+namespace dashboard
+
+// Synthetic data for ?demo and --demo. Locally administered MACs, example.* names, no real devices.
+priv const DEMO_NOW: u64 = 1800000000
+
+priv fn demo_rx(k: u64) -> u64 {
+    let wave = if k % 16 < 8 { k % 16 } else { 16 - k % 16 }
+    let noise = (k * 7919 + 13) % 97
+    90000 + wave * 52000 + noise * 1900 + if k % 11 == 3 { 380000 } else { 0 }
+}
+
+priv fn demo_tx(k: u64) -> u64 {
+    let wave = if (k + 5) % 12 < 6 { (k + 5) % 12 } else { 12 - (k + 5) % 12 }
+    let noise = (k * 3571 + 7) % 89
+    24000 + wave * 21000 + noise * 900
+}
+
+priv fn demo_event(i: u64, ts: u64) -> Event {
+    let macs = ["02:00:5e:10:00:01", "02:00:5e:10:00:02", "02:00:5e:10:00:03"]
+    let ips = ["192.168.137.23", "192.168.137.41", "192.168.137.77"]
+    let kinds = ["dns", "sni", "dns", "sni", "http", "dns", "sni", "transport", "dns", "sni", "dns", "sni"]
+    let names = ["news.example", "news.example", "adult-site.example", "adult-site.example", "neverssl.example",
+        "dns.bypass.example", "video.example", "198.51.100.9", "school.example", "cdn.example",
+        "www.search.example", "games.example"]
+    let rules = ["default", "default", "hagezi-nsfw", "oisd-nsfw", "default", "hagezi-bypass", "safesearch",
+        "tor-exits", "allow", "default", "safesearch", "deny"]
+    let blocked = [false, false, true, true, false, true, false, true, false, false, false, true]
+    let n = i % 12
+    let d = (i * 5 + i / 3) % 3
+    Event { ts, mac: macs[d].clone(), ip: ips[d].clone(), kind: kinds[n].clone(),
+        name: names[n].clone(), blocked: blocked[n], rule: rules[n].clone() }
+}
+
+priv fn demo_data() -> Snapshot {
+    let now = DEMO_NOW
+    let since = now - 5400
+    let t = Traffic { since }
+    let rx: u64 = 3600000000
+    let tx: u64 = 1240000000
+    for k in 0..31 {
+        rx += demo_rx(k) * 2
+        tx += demo_tx(k) * 2
+        t.samples.push(Sample { ts: now - 60 + k * 2, rx, tx })
+    }
+    t.devices = [
+        DeviceTraffic { mac: "02:00:5e:10:00:01", up: 812000000, first: now - 5100 },
+        DeviceTraffic { mac: "02:00:5e:10:00:02", up: 254000000, first: now - 2460 },
+        DeviceTraffic { mac: "02:00:5e:10:00:03", up: 18400000, first: now - 312 }
+    ]
+    let events: Vec<Event> = []
+    for i in 0..60 { events.push(demo_event(i, now - i * 9 - (i * 7) % 5)) }
+    Snapshot {
+        status: Status { hotspot: true, ssid: "Lab Network demo", clients: 3, ifindex: 23,
+            adapter: "Microsoft Wi-Fi Direct Virtual Adapter #2", band: "2.4 GHz", security: "Wpa2", rx, tx }
+        blocked: 214, now
+        clients: [
+            Client { mac: "02:00:5e:10:00:01", ip: "192.168.137.23", hostname: "pixel-demo", vendor: "Google" },
+            Client { mac: "02:00:5e:10:00:02", ip: "192.168.137.41", hostname: "studio-ipad", vendor: "Apple" },
+            Client { mac: "02:00:5e:10:00:03", ip: "192.168.137.77", hostname: "guest-laptop", vendor: "Intel" }
+        ]
+        profiles: [
+            Profile { mac: "02:00:5e:10:00:01", alias: "Test phone",
+                policy: Policy { mode: "filtered", allow: ["school.example"], deny: ["games.example"] } },
+            Profile { mac: "02:00:5e:10:00:02", alias: "Studio tablet",
+                policy: Policy { mode: "strict", allow: ["docs.example", "news.example", "school.example"] } },
+            Profile { mac: "02:00:5e:10:00:03", policy: Policy { mode: "off" } }
+        ]
+        events
+        feeds: [
+            Feed { name: "hagezi-nsfw", url: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/nsfw.txt", count: 74210, updated: now - 2700 },
+            Feed { name: "oisd-nsfw", url: "https://nsfw.oisd.nl/", count: 391872, updated: now - 2700 },
+            Feed { name: "hagezi-bypass", url: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/doh-vpn-proxy-bypass.txt", count: 18840, updated: now - 2700 },
+            Feed { name: "stevenblack-sinfonietta", url: "https://raw.githubusercontent.com/StevenBlack/hosts/master/extensions/porn/sinfonietta/hosts", count: 29400, updated: now - 2700 },
+            Feed { name: "x4b-vpn", url: "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt", count: 6610, updated: now - 90000, error: "HTTP 503. Kept the last good copy." },
+            Feed { name: "tor-exits", url: "https://check.torproject.org/torbulkexitlist", count: 1290, updated: now - 2700 },
+            Feed { name: "hagezi-doh", url: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/ips/doh.txt", count: 3420, updated: now - 2700 }
+        ]
+        traffic: t
+    }
+}
+
+// Advances the demo by one two-second poll so the Traffic and Requests pages move.
+priv fn demo_step(mut d: Snapshot) {
+    d.now += 2
+    let k = (d.now - DEMO_NOW) / 2 + 31
+    let rx = d.status.rx + demo_rx(k) * 2
+    let tx = d.status.tx + demo_tx(k) * 2
+    d.status.rx = rx
+    d.status.tx = tx
+    d.traffic.samples.push(Sample { ts: d.now, rx, tx })
+    if d.traffic.samples.len() > 31 { let _ = d.traffic.samples.remove(0) ?? return }
+    for dev in mut d.traffic.devices { dev.up += demo_tx(k) }
+    if k % 2 == 0 {
+        d.events.insert(0, demo_event(k * 7, d.now)) ?? return
+        if d.events.len() > 200 { let _ = d.events.pop() ?? return }
+    }
+}

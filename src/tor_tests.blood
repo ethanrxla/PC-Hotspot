@@ -1,0 +1,73 @@
+namespace hotspot
+
+priv fn tor_fixture() -> TorFlow {
+    let header = Vec.filled<u8>(40, 0)
+    header[0] = 69
+    header[16] = 198
+    header[17] = 51
+    header[18] = 100
+    header[19] = 1
+    TorFlow { p: rt_packet("198.51.100.1", 443, 6), header, mac: "test", index: 1, layer: 1, seen: 0, base: 4294967294, next: 1 }
+}
+
+test "Tor readiness requires complete bootstrap and a live process" {
+    assert tor_progress("Bootstrapped 45% (loading)", 10) == 45
+    assert tor_progress("Bootstrapped 100", 45) == 45
+    assert tor_progress("Bootstrapped 101%", 45) == 45
+    assert !tor_options(-2).tor && !tor_options(-1).tor && !tor_options(99).tor
+    assert tor_options(tor_progress("[notice] Bootstrapped 100% (done)", 90)).tor
+    assert effective_route("tor", "normal", tor_options(-2)) == "tor"
+}
+
+test "Tor never hands ordinary packets to Direct even with filtering off" {
+    let lists = rt_lists()
+    let d = DevicePolicy { mode: "off" }
+    assert route_classify(rt_packet("198.51.100.1", 80, 6), d, "tor", lists) is .Tor
+    assert route_classify(rt_packet("198.51.100.1", 53, 17), d, "tor", lists) is .Tor
+    assert route_classify(rt_packet("198.51.100.1", 53, 6), d, "tor", lists) is .Tor
+    assert route_classify(rt_packet("198.51.100.1", 443, 17), d, "tor", lists) is .Stop(_)
+    assert route_classify(rt_packet("2001:db8::1", 443, 6), d, "tor", lists) is .Stop(_)
+    assert route_classify(rt_packet("198.51.100.1", 41641, 17), d, "tor", lists) is .Stop(_)
+    assert route_classify(rt_packet("100.64.0.1", 443, 6), d, "tor", lists) is .Pass
+    assert route_classify(rt_packet(GATEWAY_IP, 80, 6), d, "tor", lists) is .Portal
+}
+
+test "Tor applies VPN and DoH rules before SOCKS and uses isolated SafeSearch RESOLVE" {
+    let lists = rt_lists()
+    let d = DevicePolicy {}
+    assert add_list(mut lists.doh, "doh", true, "198.51.100.1\n") == 1
+    assert route_classify(rt_packet("198.51.100.1", 443, 6), d, "tor", lists) is .Stop(reason) && reason == "doh"
+    assert route_classify(rt_packet("203.0.113.5", 80, 6), d, "tor", lists) is .Stop(_)
+    assert route_classify(rt_packet("198.51.100.1", 51820, 6), d, "tor", lists) is .Stop(_)
+    let f = tor_fixture()
+    let connect = tor_request(f, "")
+    assert connect.len() == 10 && connect[1] == 1 && read16(connect, 8) == 443
+    let resolve_req = tor_request(f, decide(lists.rules, d, "www.google.com").target)
+    assert resolve_req[1] == 240 && resolve_req[3] == 3
+    assert rt_text(tor_tail(resolve_req[..resolve_req.len() - 2], 5)) == "forcesafesearch.google.com"
+    assert tor_auth("a")[2] != tor_auth("b")[2]
+}
+
+test "Tor cumulative ACK wraps, rejects unsent bytes, handles zero window and FIN" {
+    let f = tor_fixture()
+    f.down = [1, 2, 3]
+    f.sent = 3
+    assert !tor_ack(mut f, 2, 4096, 1)
+    assert tor_ack(mut f, 0, 0, 2)
+    assert f.down.len() == 1 && f.down[0] == 3 && f.sent == 1 && f.window == 0
+    assert !tor_ack(mut f, 4294967295, 65535, 3)
+    assert tor_ack(mut f, 1, 1024, 4) && !f.finished
+    f.eof = true
+    f.sent = 1
+    assert tor_ack(mut f, 2, 1024, 5) && f.finished
+}
+
+test "Tor holds a fragmented hello and denies the SNI before opening SOCKS" {
+    provide { std.sys.Host } {
+        let hello = std.sys.Fs.read("tests/curl-clienthello.bin")?
+        let d = DevicePolicy { deny: ["fixture.example"] }
+        assert tor_hello(hello[..17], Rules {}, d) is .None
+        let .Some((name, decision)) = tor_hello(hello, Rules {}, d) else { assert false; return }
+        assert name == "fixture.example" && decision.blocked
+    }
+}

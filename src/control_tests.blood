@@ -1,0 +1,134 @@
+namespace hotspot
+
+test "device changes validate and persist canonical identities" {
+    let p: Vec<Profile> = []
+    let mac = "02:00:00:00:00:ab"
+    assert apply_change(mut p, "mode", Change { mac: "02-00-00-00-00-AB", value: "strict" })
+    assert !apply_change(mut p, "mode", Change { mac: mac.clone(), value: "disabled" })
+    assert !apply_change(mut p, "allow", Change { mac: "x", value: "example.org" })
+    assert apply_change(mut p, "allow", Change { mac: mac.clone(), value: "Example.Org." })
+    assert apply_change(mut p, "allow", Change { mac: mac.clone(), value: "example.org" })
+    assert p.len() == 1 && p[0].policy.allow.len() == 1
+    provide { std.sys.MemFs } {
+        store_json("profiles.json", p)?
+        let saved = profiles_at(".") ?? []
+        assert profile_for(saved, mac).mode == "strict"
+        assert profile_for(saved, "").mode == "filtered"
+    }
+}
+
+test "control rejects DNS rebinding, foreign origins and missing tokens" {
+    let headers = AdminHeaders { host: "127.0.0.1:9090", auth: "Bearer test" }
+    assert authorized(headers, "test")
+    assert !authorized(headers, "wrong")
+    headers.auth = ""
+    assert !authorized(headers, "test")
+    headers.auth = "Bearer test"
+    headers.origin = "https://example.com"
+    assert !authorized(headers, "test")
+    headers.origin = ""
+    headers.host = "example.com"
+    assert !authorized(headers, "test")
+}
+
+test "legacy cookies confer no admin authority" {
+    let headers = AdminHeaders { host: "127.0.0.1:9090", cookie: "theme=dark; pch_admin=test" }
+    assert !authorized(headers, "test")
+    assert !authorized(headers, "other")
+    headers.cookie = "pch_admin="
+    assert !authorized(headers, "")
+    headers.cookie = "xpch_admin=test"
+    assert !authorized(headers, "test")
+    headers.cookie = "pch_admin=test"
+    headers.origin = "https://example.com"
+    assert !authorized(headers, "test")
+}
+
+test "aliases are stored on device profiles and validated" {
+    let p: Vec<Profile> = []
+    let mac = "02:00:00:00:00:0c"
+    assert apply_change(mut p, "alias", Change { mac: mac.clone(), value: "  Studio tablet " })
+    assert p.len() == 1 && p[0].alias == "Studio tablet"
+    assert !apply_change(mut p, "alias", Change { mac: mac.clone(), value: "a very long alias that exceeds thirty two bytes" })
+    assert !apply_change(mut p, "alias", Change { mac: mac.clone(), value: "bad\u{7}" })
+    assert apply_change(mut p, "alias", Change { mac: mac.clone(), value: "" })
+    assert p[0].alias.is_empty() && p[0].policy.mode == "filtered"
+    let old = std.json.decode<Profile>("{\"mac\":\"02:00:00:00:00:0c\",\"policy\":{\"mode\":\"strict\"}}")?
+    assert old.alias.is_empty() && old.policy.mode == "strict"
+}
+
+test "traffic samples throughput and tracks connected devices" {
+    let t = Traffic {}
+    let mac = "02:00:00:00:00:01"
+    let clients: Vec<Client> = [Client { mac: mac.clone(), ip: "192.168.137.20", hostname: "", vendor: "" }]
+    let status = Status { hotspot: true, rx: 1000, tx: 400 }
+    traffic_tick(mut t, status, clients, 100)
+    count_upload(mut t, mac, 1500)
+    count_upload(mut t, "", 99)
+    traffic_tick(mut t, Status { hotspot: true, rx: 2000, tx: 900 }, clients, 101)
+    traffic_tick(mut t, Status { hotspot: true, rx: 5000, tx: 1900 }, clients, 102)
+    assert t.since == 100 && t.samples.len() == 2
+    assert t.samples[1].rx == 5000 && t.samples[1].ts == 102
+    assert t.devices.len() == 1 && t.devices[0].up == 1500 && t.devices[0].first == 100
+    traffic_tick(mut t, Status {}, [], 110)
+    assert t.devices[0].first == 0 && t.devices[0].up == 1500
+    for i in 0..100 { traffic_tick(mut t, Status { hotspot: true, rx: i + 1, tx: 1 }, [], 200 + i * 2) }
+    assert t.samples.len() == SAMPLES
+}
+
+test "dashboard snapshot carries AP details and traffic" {
+    let legacy = std.json.decode<Status>("{\"hotspot\":true,\"ssid\":\"Demo\",\"clients\":1}")?
+    assert legacy.band.is_empty() && legacy.rx == 0
+    let raw = std.json.encode(Dashboard {
+        status: Status { hotspot: true, band: "2.4 GHz", security: "WPA2", rx: 7 }, blocked: 0, now: 1,
+        clients: [], profiles: [], events: [], feeds: [], prefs: Preferences {},
+        traffic: Traffic { since: 1, samples: [Sample { ts: 1, rx: 7, tx: 3 }] }
+    })
+    assert raw.contains("\"band\":\"2.4 GHz\"") && raw.contains("\"samples\":[{\"ts\":1,\"rx\":7,\"tx\":3}]")
+}
+
+test "portal save refuses unreadable profiles instead of restoring stale state" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let e = Engine {}
+        std.sys.Fs.write_atomic("profiles.json", "broken")?
+        assert !save_choice(".", mut e, "02:00:00:00:00:01", "normal")
+        assert std.sys.Fs.read_text("profiles.json")? == "broken"
+    }
+}
+
+test "bounded log tail skips partial lines and write failures preserve filtering" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = "xxxxxxxx"
+        for _ in 0..15 { data = "$data$data" }
+        std.sys.Fs.write_atomic("large", "$data\nrecent\n")?
+        assert recent_text("large") == "recent\n"
+        let stats = Counters {}
+        std.sys.Fs.write_atomic("file", "no directory")?
+        record("file", mut stats, "a", rt_packet("192.0.2.1", 53, 17), "dns", "example.test", Decision { blocked: true, rule: "test" })
+        assert stats.blocked == 1 && stats.log_errors == 1
+    }
+}
+
+test "portal save preserves a newer dashboard policy on a different device" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let e = Engine {}
+        let other = "02:00:00:00:00:02"
+        let profiles: Vec<Profile> = []
+        assert apply_change(mut profiles, "mode", Change { mac: other.clone(), value: "strict" })
+        store_json("profiles.json", profiles)?
+        assert save_choice(".", mut e, "02:00:00:00:00:01", "normal")
+        let back = profiles_at(".") ?? []
+        assert back.len() == 2 && profile_for(back, other).mode == "strict"
+    }
+}
+
+test "full daily log starts a bounded segment with the latest event" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = "xxxxxxxx"
+        for _ in 0..20 { data = "$data$data" }
+        std.sys.Fs.write_atomic("requests-0.jsonl", data)?
+        append_event(".", Event { ts: 1, mac: "", ip: "", kind: "dns", name: "example.test", blocked: false, rule: "" })?
+        let text = std.sys.Fs.read_text("requests-0.jsonl")?
+        assert text.len() < 8192 && text.contains("example.test")
+    }
+}

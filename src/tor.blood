@@ -1,0 +1,425 @@
+namespace hotspot
+
+priv struct Tor {
+    flows: Vec<TorFlow> = []
+    progress: i32 = -1
+    partial: str = ""
+    retry: u64 = 0
+    pumped: u64 = 0
+}
+
+priv fn tor_options(n: i32) -> RouteOptions {
+    if n == -1 { return RouteOptions {} }
+    let note = if n < 0 { "Tor stopped or could not bind its ports. Retrying." }
+        else if n == 100 { "Tor connected" } else { "Tor connecting ($n%)" }
+    RouteOptions { tor: n == 100, tor_note: note }
+}
+
+priv fn tor_progress(line: str, old: i32) -> i32 {
+    let parts = line.split("Bootstrapped ")
+    if parts.len() != 2 { return old }
+    let end = std.bytes.find_byte(parts[1], 0, parts[1].len(), '%')
+    if end == parts[1].len() { return old }
+    let n = std.num.parse_u64(parts[1][..end]) ?? return old
+    if n > 100 { return old }
+    n.to_i32()
+}
+
+priv fn tor_supervise(mut t: Tor, root: str, now: u64) needs { Divert } {
+    if t.progress < 0 {
+        if now < t.retry { return }
+        t.retry = now + 10
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(root) ?? return
+            t.progress = Divert.tor_start(path, TOR_SOCKS, 39053)
+        }
+        return
+    }
+    let buf = Vec.filled<u8>(4096, 0)
+    for _ in 0..8 {
+        let n = Divert.tor_read(mut buf, t.progress)
+        if n < 0 {
+            Divert.tor_stop()
+            t.progress = -2
+            t.partial = ""
+            t.retry = now + 5
+            return
+        }
+        if n == 0 { return }
+        t.partial.push(std.text.from_utf8_slice(buf[..n.to_u64()]) ?? "")
+        let lines = t.partial.split("\n")
+        if lines.is_empty() { return }
+        for i in 0..lines.len() - 1 { t.progress = tor_progress(lines[i], t.progress) }
+        t.partial = lines[lines.len() - 1].clone()
+        if t.partial.len() > 4096 { t.partial = "" }
+    }
+}
+
+// No listening socket. One client tuple, lease and capture interface own
+// each TCP endpoint. up holds unconsumed client data, down includes bytes
+// still awaiting cumulative ACK. Neither queue grows past 64 KiB.
+priv struct TorFlow {
+    p: Packet
+    header: Vec<u8>
+    mac: str
+    index: u32
+    layer: u32
+    seen: u64
+    next: u32
+    base: u32
+    window: u64 = 0
+    mss: u64 = 536
+    established: bool = false
+    fin: bool = false
+    shut: bool = false
+    eof: bool = false
+    finished: bool = false
+    up: Vec<u8> = []
+    down: Vec<u8> = []
+    sent: u64 = 0
+    timer: u64 = 0
+    rto: u64 = 600
+    fd: u64 = 0
+    stage: u8 = 0
+    request: Vec<u8> = []
+    handshake: Vec<u8> = []
+    response: Vec<u8> = []
+    query: Option<DnsQuery> = .None
+}
+
+priv fn tor_tail(data: [u8], n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(data[n..])
+    v
+}
+
+priv fn tor_send(f: TorFlow, flags: u8, seq: u32, body: [u8]) -> bool needs { Divert } {
+    let out = reply(f.header, f.p, flags, seq, f.next, body)
+    if out.is_empty() { return false }
+    if f.p.proto == 6 {
+        let room = 65535 - f.up.len()
+        out[34] = (room / 256).to_u8()
+        out[35] = (room % 256).to_u8()
+    }
+    Divert.queued_reply(mut out, f.index) != 0
+}
+
+@overflow(wrap)
+priv fn tor_distance(a: u32, b: u32) -> u64 { (b - a).to_u64() }
+
+priv fn tor_ack(mut f: TorFlow, ack: u32, window: u16, now: u64) -> bool {
+    let n = tor_distance(f.base, ack)
+    if n > f.sent { return false }
+    f.window = window.to_u64()
+    if n > 0 {
+        if n > f.down.len() { f.finished = true }
+        f.down = tor_tail(f.down, std.num.min(n, f.down.len()))
+        f.sent -= n
+        f.base = ack
+        f.timer = now
+        f.rto = 600
+    }
+    true
+}
+
+priv fn tor_mss(wire: [u8], p: Packet) -> u64 {
+    let i = (wire[0] & 15).to_u64() * 4 + 20
+    while i < p.offset {
+        if wire[i] == 0 { break }
+        if wire[i] == 1 { i += 1; continue }
+        if i + 2 > p.offset { break }
+        let n = wire[i + 1].to_u64()
+        if n < 2 || i + n > p.offset { break }
+        if wire[i] == 2 && n == 4 { return std.num.min(1200, std.num.max(1, read16(wire, i + 2).to_u64())) }
+        i += n
+    }
+    536
+}
+
+// SOCKS RESOLVE uses the same authentication as CONNECT. A shared UDP
+// DNSPort cannot express per-device SOCKS credentials.
+priv fn tor_request(f: TorFlow, name: str) -> Vec<u8> {
+    if !name.is_empty() {
+        if name.len() > 255 { return [] }
+        let req: Vec<u8> = [5, 240, 0, 3, name.len().to_u8()]
+        req.push_bytes(std.bytes.of_str(name))
+        req.push_u16_be(0)
+        return req
+    }
+    let req: Vec<u8> = [5, 1, 0, 1]
+    req.push_bytes(f.header[16..20])
+    req.push_u16_be(f.p.key.port)
+    req
+}
+
+priv fn tor_auth(mac: str) -> Vec<u8> {
+    let auth: Vec<u8> = [1, mac.len().to_u8()]
+    auth.push_bytes(std.bytes.of_str(mac))
+    auth.push(1)
+    auth.push(120)
+    auth
+}
+
+priv fn tor_begin(mut f: TorFlow, name: str) -> bool needs { Divert } {
+    f.request = tor_request(f, name)
+    if f.request.is_empty() { return false }
+    f.fd = Divert.tor_socket(TOR_SOCKS)
+    f.handshake = [5, 1, 2]
+    f.stage = 1
+    f.fd != 0
+}
+
+priv fn tor_dns(mut f: TorFlow, answer: Vec<u8>) {
+    f.down = if f.p.proto == 17 { answer.clone() } else { dns_frame(answer) }
+    f.eof = true
+    f.shut = true
+    f.stage = 5
+}
+
+// No socket exists while the ClientHello is incomplete or denied.
+priv fn tor_hello(data: [u8], rules: Rules, device: DevicePolicy) -> Option<(str, Decision)> {
+    match inspect_tls(data) {
+        .Pending => .None
+        .Rejected => .Some(("", Decision { blocked: true, rule: "invalid-hello" }))
+        .Ready(hello) => .Some((hello.name.clone(), hello_policy(rules, device, hello)))
+    }
+}
+
+priv fn tor_filter(root: str, mut stats: Counters, mut f: TorFlow, rules: Rules, device: DevicePolicy) -> bool
+    needs { Divert, std.sys.Clock, std.sys.Fs } {
+    if f.p.key.port == 53 {
+        if f.p.proto == 6 && (f.up.len() < 2 || f.up.len() < 2 + read16(f.up, 0).to_u64()) { return !f.fin }
+        let start: u64 = if f.p.proto == 6 { 2 } else { 0 }
+        let .Some(q) = dns_parse(f.up[start..]) else { return false }
+        let d = decide(rules, device, q.name)
+        record(root, mut stats, f.mac, f.p, "dns", q.name, d)
+        f.up = []
+        if d.blocked { tor_dns(mut f, dns_block(q, d.rule == "canary")); return true }
+        if q.kind != 1 { tor_dns(mut f, dns_empty(q)); return true }
+        let name = if d.target.is_empty() { q.name.clone() } else { d.target.clone() }
+        f.query = .Some(q)
+        return tor_begin(mut f, name)
+    }
+    if f.p.key.port == 443 && device.mode != "off" {
+        let .Some((name, d)) = tor_hello(f.up, rules, device) else { return !f.fin && f.up.len() < 65535 }
+        record(root, mut stats, f.mac, f.p, "sni", name, d)
+        if d.blocked { return false }
+    }
+    tor_begin(mut f, "")
+}
+
+priv fn tor_input(root: str, mut e: Engine, rules: Rules, device: DevicePolicy, mac: str,
+    p: Packet, wire: [u8], index: u32, layer: u32) -> bool
+    needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let now = std.sys.Clock.now() / 1_000_000
+    let udp = p.proto == 17
+    let syn = p.flags & 2 != 0
+    if syn && (p.flags & 21 != 0 || p.offset != wire.len()) { return reject(wire, p) }
+    let pos = e.tor.flows.len()
+    if !udp {
+        for i in 0..pos {
+            let .Some(old) = e.tor.flows.get_view(i) else { break }
+            if old.p.proto == 6 && old.p.key == p.key && old.index == index && old.layer == layer && old.mac == mac {
+                pos = i
+                break
+            }
+        }
+    }
+    let f = if pos < e.tor.flows.len() {
+        e.tor.flows.swap_remove(pos) ?? return false
+    } else {
+        let used: u64 = 0
+        for flow in e.tor.flows { if flow.mac == mac { used += 1 } }
+        if used >= 128 { return reject(wire, p) }
+        if (!udp && !syn) || e.tor.flows.len() >= 512 { return reject(wire, p) }
+        let header: Vec<u8> = []
+        header.push_bytes(wire[..p.offset])
+        let isn = std.bytes.load_u32_be(std.sys.Random.bytes(4) ?? return false, 0)
+        TorFlow { p: p.clone(), header, mac: mac.clone(), index, layer, seen: now,
+            next: advance(p.seq, 1), base: advance(isn, 1), timer: now }
+    }
+    if syn {
+        if f.p.seq != p.seq || f.established {
+            Divert.tor_close(f.fd)
+            return reject(wire, p)
+        }
+        f.mss = tor_mss(wire, p)
+        if !tor_send(f, 18, advance(f.base, 4294967295), []) { return false }
+    } else if udp {
+        f.up.push_bytes(wire[p.offset..])
+    } else {
+        if p.flags & 4 != 0 {
+            Divert.tor_close(f.fd)
+            return true
+        }
+        let size = wire.len() - p.offset
+        let closing = p.flags & 1 != 0
+        let at = (wire[0] & 15).to_u64() * 4
+        if p.flags & 16 == 0 || p.seq != f.next || !tor_ack(mut f, p.ack, read16(wire, at + 14), now) {
+            if !tor_send(f, 16, advance(f.base, f.sent), []) { return false }
+        } else {
+            f.established = true
+            f.seen = now
+            if !f.fin && size + f.up.len() <= 65535 {
+                f.up.push_bytes(wire[p.offset..])
+                f.next = advance(f.next, size)
+                if closing {
+                    f.fin = true
+                    f.next = advance(f.next, 1)
+                }
+            }
+            if (size > 0 || closing) && !tor_send(f, 16, advance(f.base, f.sent), []) { return false }
+        }
+    }
+    if (udp || f.established) && f.stage == 0 && !tor_filter(root, mut e.counters, mut f, rules, device) {
+        Divert.tor_close(f.fd)
+        return reject(wire, p)
+    }
+    e.tor.flows.push(move f)
+    true
+}
+
+// Read only the current handshake frame. Bytes after CONNECT belong to TCP.
+priv fn tor_handshake(mut f: TorFlow) -> bool needs { Divert } {
+    if !f.handshake.is_empty() {
+        let n = Divert.tor_write(f.fd, f.handshake)
+        if n < 0 { return false }
+        if n > 0 { f.handshake = tor_tail(f.handshake, n.to_u64()) }
+        return true
+    }
+    let size: u64 = if f.stage == 3 { 10 } else { 2 }
+    let part = Vec.filled<u8>(size - f.response.len(), 0)
+    let n = Divert.tor_recv(f.fd, mut part)
+    if n < 0 { return false }
+    f.response.push_bytes(part[..n.to_u64()])
+    if f.response.len() < size { return true }
+    if f.stage == 1 {
+        if f.response[0] != 5 || f.response[1] != 2 { return false }
+        f.handshake = tor_auth(f.mac)
+    } else if f.stage == 2 {
+        if f.response[0] != 1 || f.response[1] != 0 { return false }
+        f.handshake = f.request.clone()
+    } else {
+        if f.response[0] != 5 || f.response[1] != 0 || f.response[2] != 0 || f.response[3] != 1 { return false }
+        if f.query is .Some(q) {
+            let answer = dns_local(q, 0, 4)
+            let at = 12 + q.question.len() + 12
+            for i in 0..4 { answer[at + i] = f.response[4 + i] }
+            tor_dns(mut f, answer)
+            return true
+        }
+    }
+    f.response = []
+    f.stage += 1
+    true
+}
+
+priv fn tor_io(mut f: TorFlow, now: u64) -> bool needs { Divert } {
+    if f.stage == 0 || f.stage == 5 { return true }
+    if f.stage < 4 {
+        let ok = tor_handshake(mut f)
+        if f.stage == 5 {
+            Divert.tor_close(f.fd)
+            f.fd = 0
+        }
+        return ok
+    }
+    if !f.up.is_empty() {
+        let n = Divert.tor_write(f.fd, f.up)
+        if n < 0 { return false }
+        if n > 0 {
+            let reopen = f.up.len() >= 32768
+            f.up = tor_tail(f.up, n.to_u64())
+            if reopen && !tor_send(f, 16, advance(f.base, f.sent), []) { return false }
+        }
+    } else if f.fin && !f.shut {
+        if Divert.tor_write(f.fd, []) < 0 { return false }
+        f.shut = true
+    }
+    if !f.eof && f.down.len() < 65535 {
+        let buf = Vec.filled<u8>(std.num.min(8192, 65535 - f.down.len()), 0)
+        let n = Divert.tor_recv(f.fd, mut buf)
+        if n == -2 { f.eof = true }
+        else if n < 0 { return false }
+        else if n > 0 {
+            f.down.push_bytes(buf[..n.to_u64()])
+            f.seen = now
+        }
+    }
+    true
+}
+
+priv fn tor_output(mut f: TorFlow, now: u64) -> bool needs { Divert } {
+    if f.p.proto == 17 {
+        if !f.eof { return true }
+        f.finished = true
+        return tor_send(f, 0, 0, f.down)
+    }
+    if !f.established {
+        if now >= f.timer + f.rto {
+            f.timer = now
+            f.rto = std.num.min(f.rto * 2, 8000)
+            return tor_send(f, 18, advance(f.base, 4294967295), [])
+        }
+        return true
+    }
+    if f.finished { return true }
+    let total = f.down.len() + (if f.eof { 1 } else { 0 })
+    if total == 0 { return true }
+    // Persist probes recover a lost window update. Keep unacknowledged
+    // bytes until a valid cumulative ACK, including across sequence wrap.
+    if now >= f.timer + f.rto && (f.sent > 0 || f.window == 0) {
+        f.timer = now
+        f.rto = std.num.min(f.rto * 2, 8000)
+        let count = if f.window == 0 { 1 } else { std.num.min(f.sent, f.mss) }
+        f.sent = std.num.max(f.sent, count)
+        let n = std.num.min(count, f.down.len())
+        return tor_send(f, if n < count { 17 } else { 16 }, f.base, f.down[..n])
+    }
+    for _ in 0..8 {
+        let limit = std.num.min(total, f.window)
+        if f.sent >= limit { break }
+        let end = std.num.min(limit, f.sent + f.mss)
+        let n = std.num.min(end, f.down.len())
+        if !tor_send(f, if end > n { 17 } else { 24 }, advance(f.base, f.sent), f.down[f.sent..n]) { return false }
+        if f.sent == 0 { f.timer = now }
+        f.sent = end
+    }
+    true
+}
+
+priv fn tor_pump(mut e: Engine, now: u64) -> bool needs { Divert } {
+    if now == e.tor.pumped { return true }
+    e.tor.pumped = now
+    Divert.tor_poll(if e.tor.flows.is_empty() { 0 } else { 1 })
+    let i = e.tor.flows.len()
+    while i > 0 {
+        i -= 1
+        let f = e.tor.flows.swap_remove(i) ?? return false
+        let lease = identity(e.clients, f.p.key.src)
+        let route = effective_route(saved_route(e.profiles, lease), e.new_devices, e.options)
+        let limit: u64 = if f.stage == 4 { 600000 } else { 30000 }
+        if !e.options.tor || lease != f.mac || route != "tor" || now > f.seen + limit {
+            Divert.tor_close(f.fd)
+            continue
+        }
+        if !tor_io(mut f, now) {
+            if f.query is .Some(q) {
+                Divert.tor_close(f.fd)
+                f.fd = 0
+                tor_dns(mut f, dns_fail(q))
+            } else {
+                Divert.tor_close(f.fd)
+                if !tor_send(f, 20, advance(f.base, f.sent), []) { return false }
+                continue
+            }
+        }
+        if !tor_output(mut f, now) { return false }
+        if f.finished && (f.shut || f.p.proto == 17) {
+            Divert.tor_close(f.fd)
+        } else {
+            e.tor.flows.push(move f)
+        }
+    }
+    true
+}

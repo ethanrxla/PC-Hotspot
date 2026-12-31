@@ -1,0 +1,205 @@
+namespace hotspot
+
+@derive(std.Json)
+pub struct DevicePolicy {
+    mode: str = "filtered"
+    block_vpn: bool = true
+    allow: Vec<str> = []
+    deny: Vec<str> = []
+}
+
+pub struct Decision {
+    blocked: bool = false
+    rule: str
+    target: str = ""
+    explicitly_allowed: bool = false
+}
+
+priv struct DomainList {
+    label: str
+    names: Vec<str>
+}
+
+pub struct Rules {
+    priv domains: Vec<DomainList> = []
+    priv networks: trie.IpTable<str> = trie.IpTable.new()
+}
+
+/// One comparison form for IDNs, wire questions, admin input and list entries.
+/// Permit underscore labels for DNS service records. Reject rule syntax in names.
+pub fn domain_name(raw: str) -> str {
+    if raw.is_empty() || raw.len() > 1024 { return "" }
+    let ascii = std.url.domain_to_ascii_with(raw, check_hyphens: false) ?? ""
+    for i in 0..ascii.len() {
+        let c = ascii.byte(i)
+        if c == '-' {
+            if i == 0 || ascii.byte(i - 1) == '.' || i + 1 == ascii.len() || ascii.byte(i + 1) == '.' { return "" }
+        } else if c != '.' && c != '_' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') {
+            return ""
+        }
+    }
+    if ascii.ends_with(".") { return ascii[..ascii.len() - 1].clone() }
+    ascii
+}
+
+priv fn add_domain(mut names: Vec<str>, raw: str) {
+    let name = domain_name(raw)
+    // Exclude hosts-file boilerplate and accidental TLD-wide rules.
+    if !name.contains(".") || name == "localhost.localdomain" { return }
+    if (try std.sys.Ipv4Addr.parse(name)).is_ok() { return }
+    names.push(move name)
+}
+
+priv fn word_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s.byte(i) != ' ' && s.byte(i) != '\t' { i += 1 }
+    i
+}
+
+priv fn domain_line(mut names: Vec<str>, line: str) {
+    if line.starts_with("||") && line.ends_with("^") {
+        add_domain(mut names, line[2..line.len() - 1].clone())
+        return
+    }
+    let end = word_end(line, 0)
+    if end == line.len() {
+        add_domain(mut names, line)
+        return
+    }
+    if (try std.sys.IpAddr.parse(line[..end])).is_err() { return }
+    // A hosts line can have multiple aliases and mixed whitespace.
+    let at = end
+    while at < line.len() {
+        if line.byte(at) == ' ' || line.byte(at) == '\t' {
+            at += 1
+            continue
+        }
+        let next = word_end(line, at)
+        add_domain(mut names, line[at..next].clone())
+        at = next
+    }
+}
+
+priv fn policy_network(line: str) -> Option<trie.IpNet> {
+    if line.contains("/") { return (try trie.IpNet.parse(line)).ok() }
+    let bits: u64 = if line.contains(":") { 128 } else { 32 }
+    (try trie.IpNet.parse("$line/$bits")).ok()
+}
+
+/// Build each candidate snapshot in fresh Rules. The count excludes comments,
+/// empty rows and invalid entries, so an empty refresh can be rejected.
+pub fn add_list(mut rules: Rules, label: str, ip_list: bool, text: str) -> u64 {
+    if label.is_empty() { return 0 }
+    let names: Vec<str> = []
+    let accepted: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        let start = pos
+        let end = std.bytes.next_line(text, mut pos)
+        let stop = std.bytes.find_byte(text, start, end, '#')
+        let line = text[start..stop].trim()
+        if line.is_empty() || line.starts_with("!") || line.starts_with("@@") || line.starts_with("[") { continue }
+        if ip_list {
+            if policy_network(line) is .Some(net) {
+                rules.networks.insert(net, label.clone())
+                accepted += 1
+            }
+        } else {
+            domain_line(mut names, line)
+        }
+    }
+    if ip_list || names.is_empty() { return accepted }
+    names.sort()
+    names.dedup()
+    accepted = names.len()
+    rules.domains.push(DomainList { label: label.clone(), names })
+    accepted
+}
+
+pub fn ip_rule(rules: Rules, ip: str) -> str {
+    let .Ok(addr) = try std.sys.IpAddr.parse(ip) else { return "" }
+    if rules.networks.longest_prefix_view(addr) is .Some(label) { return label.to_owned() }
+    ""
+}
+
+priv fn category(rules: Rules, name: str) -> str {
+    category_for(rules, name, true)
+}
+
+priv fn category_for(rules: Rules, name: str, vpn: bool) -> str {
+    // Walk only label boundaries. Most-specific suffix wins, then source order.
+    let i: u64 = 0
+    while i < name.len() {
+        for list in rules.domains {
+            if !vpn && list.label == "hagezi-bypass" { continue }
+            if (try list.names.binary_search(name[i..])).is_ok() { return list.label.clone() }
+        }
+        i = std.bytes.find_byte(name, i, name.len(), '.') + 1
+    }
+    ""
+}
+
+// Tailscale's control plane, logs and DERP names resolve on every route and mode.
+priv fn tailscale_host(host: str) -> bool {
+    for suffix in ["tailscale.com", "tailscale.io"] {
+        if host == suffix || host.ends_with(".$suffix") { return true }
+    }
+    false
+}
+
+priv fn override_matches(items: Vec<str>, name: str) -> bool {
+    for item in items {
+        let suffix = domain_name(item)
+        if suffix.is_empty() || !name.ends_with(suffix) { continue }
+        if suffix.len() == name.len() || name.byte(name.len() - suffix.len() - 1) == '.' { return true }
+    }
+    false
+}
+
+priv fn google_search(host: str) -> bool {
+    // Supported search country domains from www.google.com/supported_domains.
+    // Keep mail, accounts, unrelated suffixes and the rewrite target untouched.
+    let base = if host.starts_with("www.") { 4 } else if host.starts_with("images.") { 7 } else { 0 }
+    if !host[base..].starts_with("google.") { return false }
+    let ending = host[base + 7..]
+    let cc = " ad ae al am as at az ba be bf bg bi bj bs bt by ca cd cf cg ch ci cl cm cn cv cz de dj dk dm dz ee es fi fm fr ga ge gg gl gm gr gy hn hr ht hu ie im iq is it je jo ki kg kz la li lk lt lu lv md me mg mk ml mn mu mv mw ne nl no nr nu pl pn ps pt ro rs ru rw sc se sh si sk sm sn so sr st td tg tl tm tn to tt vu ws "
+    let co = " ao bw ck cr id il in jp ke kr ls ma mz nz th tz ug uk uz ve vi za zm zw "
+    let com = " af ag ar au bd bh bn bo br bz co cu cy do ec eg et fj gh gi gt hk jm kh kw lb ly mm mt mx my na ng ni np om pa pe pg ph pk pr py qa sa sb sg sl sv tj tr tw ua uy vc vn "
+    if ending == "com" || ending == "cat" { return true }
+    if ending.len() == 2 { return cc.contains(" $ending ") }
+    if ending.starts_with("co.") { return co.contains(" ${ending[3..]} ") }
+    if ending.starts_with("com.") { return com.contains(" ${ending[4..]} ") }
+    false
+}
+
+priv fn safe_search(host: str) -> str {
+    if google_search(host) { return "forcesafesearch.google.com" }
+    match host {
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" |
+        "youtubei.googleapis.com" | "youtube.googleapis.com" | "www.youtube-nocookie.com" => "restrict.youtube.com"
+        "bing.com" | "www.bing.com" | "edgeservices.bing.com" => "strict.bing.com"
+        "duckduckgo.com" | "www.duckduckgo.com" | "start.duckduckgo.com" |
+        "html.duckduckgo.com" | "lite.duckduckgo.com" => "safe.duckduckgo.com"
+        _ => ""
+    }
+}
+
+/// Only the explicit off mode skips canary blocking and SafeSearch. Allow
+/// overrides beat deny and category matches for this device, including strict.
+pub fn decide(rules: Rules, device: DevicePolicy, name: str) -> Decision {
+    if device.mode == "off" { return Decision { rule: "off" } }
+    let host = domain_name(name)
+    if host.is_empty() { return Decision { blocked: true, rule: "malformed" } }
+    if tailscale_host(host) { return Decision { rule: "tailscale", explicitly_allowed: true } }
+    if host == "use-application-dns.net" { return Decision { blocked: true, rule: "canary" } }
+    let allowed = override_matches(device.allow, host)
+    if !allowed {
+        if override_matches(device.deny, host) { return Decision { blocked: true, rule: "deny" } }
+        if device.mode != "filtered" { return Decision { blocked: true, rule: "strict" } }
+        let rule = category_for(rules, host, device.block_vpn)
+        if !rule.is_empty() { return Decision { blocked: true, rule } }
+    }
+    let target = safe_search(host)
+    let rule = if !target.is_empty() { "safesearch" } else if allowed { "allow" } else { "default" }
+    Decision { rule, target, explicitly_allowed: allowed }
+}

@@ -1,0 +1,70 @@
+namespace hotspot
+
+priv fn test_stream(p: Packet) -> Stream {
+    Stream { key: p.key.clone(), layer: 1, index: 2, mac: "", seen: 10, next: p.seq, server: 99 }
+}
+
+test "TCP DNS accepts a split length prefix and checks the server sequence" {
+    let p = Packet { offset: 0, seq: 4294967295, ack: 100, ..test_packet(53) }
+    let s = test_stream(p)
+    let frame = dns_frame(b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04test\x07example\x00\x00\x01\x00\x01")
+    // Use real IP header space for the intermediate ACK.
+    let wire = Vec.filled<u8>(40, 0)
+    wire[0] = 69
+    wire.push(frame[0])
+    p.offset = 40
+    assert stream_step(mut s, p, wire) is .Answer(a) && packet(a) is .Some(ack) && ack.ack == 0
+    p.offset = 0
+    p.seq = 0
+    p.ack = 98
+    assert stream_step(mut s, p, frame[1..]) is .Reject
+    p.ack = 100
+    assert stream_step(mut s, p, frame[1..]) is .Query(q) && dns_parse(q) is .Some(d) && d.name == "test.example"
+}
+
+test "TLS release waits for contiguous bytes and still requires policy approval" {
+    provide { std.sys.Host } {
+        let wire = std.sys.Fs.read("tests/curl-clienthello.bin")?
+        let p = Packet { offset: 0, ..test_packet(443) }
+        let s = test_stream(p)
+        assert stream_step(mut s, p, wire[..30]) is .Hold
+        p.seq = 31
+        assert stream_step(mut s, p, wire[31..]) is .Hold
+        assert s.next == 30 && s.held.len() == 1
+        p.seq = 30
+        let rules = Rules {}
+        assert add_list(mut rules, "category", false, "fixture.example") == 1
+        assert stream_step(mut s, p, wire[30..]) is .Release(h) && hello_policy(rules, DevicePolicy {}, h).blocked
+        // Chrome's decoy ECH: an ordinary site passes, a listed site stays blocked.
+        assert !hello_policy(rules, DevicePolicy {}, Hello { name: "chatgpt.com", ech: true }).blocked
+        assert hello_policy(rules, DevicePolicy {}, Hello { name: "fixture.example", ech: true }).blocked
+        // Real ECH hides the site behind a front name.
+        for front in ["cloudflare-ech.com", "a.Cloudflare-ECH.com"] {
+            let ech = Hello { name: front.clone(), ech: true }
+            assert hello_policy(rules, DevicePolicy {}, ech).rule == "ech"
+            assert !hello_policy(rules, DevicePolicy { allow: ["cloudflare-ech.com"] }, ech).blocked
+        }
+        assert !hello_policy(rules, DevicePolicy {}, Hello { name: "notcloudflare-ech.com", ech: true }).blocked
+    }
+}
+
+test "stream state stays bound to its lease and expires" {
+    let p = test_packet(443)
+    let flows: Vec<Stream> = [test_stream(p)]
+    assert find_stream(flows, p.key, 1, 2, "") == 0
+    assert find_stream(flows, p.key, 1, 2, "changed") == 1
+    assert find_stream(flows, p.key, 0, 2, "") == 1
+    expire(mut flows, 26)
+    assert flows.is_empty()
+}
+
+test "one lease cannot exhaust stream slots for another" {
+    let streams: Vec<Stream> = []
+    for i in 0..256 {
+        let p = rt_packet("192.0.2.1", 443, 6)
+        p.key.sport = i.to_u16()
+        streams.push(Stream { key: p.key.clone(), mac: "a", layer: 0, index: 1, seen: 1, next: 1 })
+    }
+    assert !stream_room(streams, "a")
+    assert stream_room(streams, "b")
+}

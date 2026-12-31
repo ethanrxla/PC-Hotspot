@@ -1,0 +1,80 @@
+namespace dashboard
+
+priv fn tenths(n: u64, unit: u64) -> str {
+    let t = n * 10 / unit
+    "${t / 10}.${t % 10}"
+}
+
+priv fn fmt_bytes(b: u64) -> str {
+    if b < 1024 { return "$b B" }
+    if b < 1048576 { return "${tenths(b, 1024)} KB" }
+    if b < 1073741824 { return "${tenths(b, 1048576)} MB" }
+    let h = b / 10737418
+    "${h / 100}.${if h % 100 < 10 { "0" } else { "" }}${h % 100} GB"
+}
+
+priv fn fmt_rate(r: f32) -> str {
+    let b = if r > 0.0 { r.to_u64() } else { 0 }
+    if b < 1024 { return "$b B/s" }
+    if b < 1048576 { return "${tenths(b, 1024)} KB/s" }
+    "${tenths(b, 1048576)} MB/s"
+}
+
+priv fn fmt_dur(secs: u64) -> str {
+    if secs < 60 { return "${secs}s" }
+    if secs < 3600 { return "${secs / 60}m ${secs % 60}s" }
+    "${secs / 3600}h ${secs % 3600 / 60}m"
+}
+
+priv fn ago(now: u64, ts: u64) -> str {
+    let d = now - std.num.min(now, ts)
+    if d < 60 { return "${d}s ago" }
+    if d < 3600 { return "${d / 60}m ago" }
+    if d < 86400 { return "${d / 3600}h ago" }
+    "${d / 86400}d ago"
+}
+
+priv fn kind_label(kind: str) -> str {
+    match kind {
+        "dns" => "DNS"
+        "sni" => "HTTPS"
+        "http" => "HTTP"
+        _ => "IP"
+    }
+}
+
+priv fn kind_detail(kind: str) -> str {
+    match kind {
+        "dns" => "udp/53 query"
+        "sni" => "tcp/443 SNI"
+        "http" => "tcp/80 Host"
+        _ => "address list"
+    }
+}
+
+priv fn device_name(d: Snapshot, mac: str) -> str {
+    let alias = profile(d, mac).alias
+    if !alias.is_empty() { return alias }
+    for c in d.clients {
+        if c.mac == mac && !c.hostname.is_empty() { return c.hostname.clone() }
+    }
+    if mac.is_empty() { "unknown" } else { mac.clone() }
+}
+
+priv fn device_traffic(d: Snapshot, mac: str) -> DeviceTraffic {
+    for t in d.traffic.devices {
+        if t.mac == mac { return DeviceTraffic { mac: t.mac.clone(), up: t.up, first: t.first } }
+    }
+    DeviceTraffic { mac: mac.clone() }
+}
+
+// Request log filter for the Requests page.
+priv fn visible(s: State, e: Event) -> bool {
+    if s.cleared > 0 && e.ts <= s.cleared { return false }
+    if s.kind != "All" && kind_label(e.kind) != s.kind { return false }
+    if s.result == "Blocked" && !e.blocked { return false }
+    if s.result == "Allowed" && e.blocked { return false }
+    if !s.client.is_empty() && e.mac != s.client { return false }
+    let q = std.text.ascii_lower_str(s.search.trim())
+    q.is_empty() || std.text.ascii_lower_str(e.name).contains(q) || e.ip.contains(q)
+}

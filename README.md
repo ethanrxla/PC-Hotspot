@@ -1,94 +1,100 @@
-# PC-Hotspot — Lab Network Dashboard
+# PC-Hotspot for Windows
 
-*Run a hotspot off of your PC's motherboard's WiFi card.*
+PC-Hotspot monitors devices connected to Windows Mobile Hotspot. Tell users before they join. The engine records device identifiers, DNS names, visible TLS server names, decisions and matching rules locally in the administrator-only ProgramData directory. Logs expire after seven days by default. Each daily file resets at 8 MiB. The dashboard reads at most the last 128 KiB per day and shows up to 200 records. Failed request writes increment log_errors without changing filtering. If critical state or heartbeat writes fail, the engine stops sharing. Allowed DNS queries use Cloudflare Families on Direct and the portal. Tor clients use Tor's resolver. No request logs are uploaded.
 
-Turn a spare WiFi card on a Linux PC into a fully managed lab hotspot: per-device
-routing policies (Direct / VPN / Tor), a branded captive portal, live traffic and
-request monitoring with TLS-SNI domain labeling, a Claude-powered traffic analyst,
-and a Discord bot — all driven from a self-hosted web dashboard.
+See [hotspot connectivity and filtering](docs/filtering.md) for device checks, domain sources and tunnel behavior.
 
-## Screenshots
+## Build
 
-| Overview | Connected devices |
-|----------|-------------------|
-| ![Overview](docs/overview.png) | ![Devices](docs/devices.png) |
-| AP status, throughput totals, and connected stations | Per-device routing (Normal / VPN / Tor) with live signal & data usage |
+Use 64-bit Windows 11, a Mobile Hotspot capable Wi-Fi adapter, Ethernet uplink, Direct3D 12, Blood 0.0.26, LLVM with lld-link and wasm-ld, MSVC Build Tools and Windows SDK. Blood for Windows is experimental. The dashboard's `ui` and `ui.web` packages come from the fork [ethanrxla/blood](https://github.com/ethanrxla/blood) (branch `ui/text-selection`, [PR](https://github.com/ethanrxla/blood/pull/1)), which adds text selection and copy to Blood's UI on top of 0.0.26. `dashboard/package.blood` pins them with `.Git { url, rev, path }` and `package.lock` records the commit. The browser host JS (`build/web/*.js`) must come from a checkout of that same commit. Run from the project root in PowerShell.
 
-| Live traffic | Requests + SNI |
-|--------------|----------------|
-| ![Traffic](docs/traffic.png) | ![Requests](docs/requests.png) |
-| Real-time RX/TX throughput and per-device totals | Live DNS + HTTPS log with per-connection domains and one-click Claude analysis |
-
-| Claude traffic analysis | Captive portal |
-|-------------------------|----------------|
-| ![Claude analysis](docs/claude-analysis.png) | ![Captive portal](docs/captive-portal.png) |
-| Claude summarizes destinations, flags anomalies, and recommends actions | Branded route chooser new devices see on first join |
-
-| Routing settings | Network settings | Discord bot |
-|------------------|------------------|-------------|
-| ![Routing settings](docs/routing-settings.png) | ![Network settings](docs/network-settings.png) | ![Discord bot](docs/discord-bot.png) |
-| Default policy for new devices | Edit SSID / passphrase / channel | Join alerts + slash commands |
-
-## Features
-
-- **WiFi hotspot management** — control a NetworkManager AP (SSID, passphrase, channel) from the browser
-- **Per-device routing policies**, applied automatically on connect and persisted across restarts:
-  - `normal` — plain NAT to your uplink
-  - `tor` — transparent Tor routing (redsocks + Tor SOCKS/DNSPort), with RFC 1918 bypass so LAN tools keep working
-  - `vpn` — WireGuard policy routing (e.g. ProtonVPN) via `ip rule` + table 200, also with LAN bypass
-  - `portal` — captive portal that redirects HTTP to a branded route chooser
-- **Request monitor with TLS-SNI domain labeling** — parses the TLS ClientHello so HTTPS
-  connections show the real domain (e.g. `youtube.com`) instead of a bare IP, alongside DNS queries
-- **Claude traffic analysis** — one click summarizes top destinations, flags suspicious
-  endpoints (WHOIS/ASN-worthy IPs), and recommends actions
-- **LocalSend-friendly networking** — multicast route, `multicast_to_unicast`,
-  firewall ACCEPTs on UDP 53317, and active HTTP registration so devices
-  discover each other even where WiFi AP multicast is unreliable
-- **Device monitor + Discord bot** — detects joins/leaves via DHCP leases + station dump,
-  posts alerts, and exposes `/ask`, `/route`, `/devices`, `/kick` slash commands
-- **Diagnostics** — per-device routing state plus a TDD multicast test suite
-  (`test_discovery.py`, also at `GET /api/network/test-discovery`)
-
-## Requirements
-
-- Linux with NetworkManager, a WiFi card that supports AP mode, and a wired/second uplink
-- Python 3.10+, Flask
-- `iw`, `iptables`, `iproute2`, `tcpdump`, `redsocks`, `tor`, `wireguard-tools` (for the respective modes)
-
-## Setup
-
-```bash
-git clone https://github.com/ethanrxla/PC-Hotspot.git && cd PC-Hotspot
-sudo ./setup.sh          # installs packages, creates .env, configures tor/redsocks
-nano .env                # set LAB_IF/WAN_IF (or leave blank to auto-detect), keys
-nmcli dev wifi hotspot ifname <wifi-if> ssid MyLab password <password>
-./run.sh                 # starts dashboard on http://<gateway-ip>:9090
+```powershell
+git clone -b ui/text-selection https://github.com/ethanrxla/blood D:\agent-wt\blood-select
+git -C D:\agent-wt\blood-select checkout b839be26fd1b08fb548c30110f6b8011c8b02d76
 ```
 
-For VPN mode, drop a WireGuard config at `./wg0.conf` (see `wg0.conf.template`).
-Use `Table = off` so wg-quick doesn't hijack the host default route — the
-dashboard adds policy routes per device instead.
+```powershell
+$env:Path = "D:\Blood\bin;D:\LLVM\bin;$env:Path"
+$env:BLOOD_CC = 'D:\LLVM\bin\clang.exe'
+$env:TEMP = $env:TMP = 'D:\blood-cache'
+New-Item -ItemType Directory -Force $env:TEMP,build\web | Out-Null
+.\scripts\fetch-deps.ps1
+# Optional WireGuard transport, requires Rust stable x64 MSVC and Cargo
+.\scripts\fetch-deps.ps1 -WireGuard
+$env:BLOOD_DB = 'D:\blood-cache\engine'
+blood test
+blood check
+blood lint
+blood build -o build\pc-hotspot.exe
+Push-Location dashboard
+$env:BLOOD_DB = 'D:\blood-cache\dashboard'
+blood test
+blood check
+blood lint
+blood build dashboard.main -o ..\build\dashboard.exe
+blood build --target wasm32-unknown-unknown --emit cdylib -o ..\build\web\surface.wasm
+Pop-Location
+.\scripts\web-assets.ps1 -BloodSource D:\agent-wt\blood-select
+.\build\dashboard.exe --demo
+```
 
-## How routing modes work
+The dependency script verifies the official WinDivert 2.2.2-A archive and extracts its driver, DLL and LGPL-3 license to build. Keep the license with those files.
 
-- **Tor**: iptables PREROUTING redirects the device's TCP to redsocks (→ Tor SOCKS5)
-  and DNS to Tor's DNSPort. RFC 1918 destinations get RETURN rules above the
-  catch-all so the LAN stays reachable. UDP 443 (QUIC) is rejected to force TCP.
-- **VPN**: `ip rule from <ip> lookup 200` sends the device's traffic to a table whose
-  default route is `wg0`, with priority-99 rules exempting private ranges.
-- **Portal**: subnet-wide HTTP redirect to the dashboard, with per-IP RETURN
-  exemptions for approved devices.
+## First run
 
-## Configuration
+Use an elevated 64-bit Windows PowerShell in the checkout root. Start with Mobile Hotspot off and no clients connected. The watchdog attempts to start sharing only after the capture queues are guarded. Windows ICS initialization can fail with WinDivert loaded. If it fails, verify sharing is off and inspect the watchdog status before retrying. Do not enable unguarded sharing to work around this. Adoption of an already running hotspot cannot protect traffic before capture starts. Set a network name of up to 32 UTF-8 bytes and an 8–63 character printable ASCII password. Use the private prompt below before starting the engine. Windows DPAPI protects the saved credentials for SYSTEM and the folder ACL restricts access.
 
-All settings read from `.env` (see `.env.example`). `LAB_IF` / `WAN_IF` auto-detect
-the AP interface and default-route uplink when left blank. Optional integrations
-(`DISCORD_WEBHOOK`, `DISCORD_BOT_TOKEN`, `ANTHROPIC_API_KEY`) are inert if unset.
+```powershell
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+$secret = Read-Host 'Hotspot password' -AsSecureString
+try {
+    @{ssid=(Read-Host 'Network name');password=[Net.NetworkCredential]::new('', $secret).Password} |
+        ConvertTo-Json -Compress | powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\hotspot.ps1 configure
+} finally { $secret.Dispose() }
+.\build\pc-hotspot.exe run
+```
 
-## Security notes
+Wait for the first feed download. From another elevated window run `build\dashboard.exe` or open [the loopback dashboard](http://127.0.0.1:9090/). Enter the current contents of `%ProgramData%\PC-Hotspot\admin.token` in the browser. Keep this bearer token private. The first upgrade rotates any token previously used in cookies. The browser remembers a separate credential in local storage for this exact origin. Clear site data to forget this browser. Delete `browser.token` from the same directory as `admin.token` to revoke remembered sessions immediately, then restart to rotate both credentials. Use `/?demo` for synthetic data. Apply & Restart Hotspot in Network Settings saves the credentials and asks the watchdog to stop and start sharing.
 
-- The dashboard runs as root (it manages iptables/ip rules) and binds `0.0.0.0:9090` —
-  keep it on a trusted LAN or firewall it off the WAN side.
-- `.env`, `wg0.conf`, `keys/`, and `lab.db` are gitignored; never commit credentials.
-- HTTPS request contents stay end-to-end encrypted; the monitor only sees DNS
-  lookups, TCP connection targets, and the plaintext TLS SNI hostname.
+For unattended startup, stop the manual instance, verify sharing has stopped and run the following from a trusted build.
+
+```powershell
+.\scripts\install-task.ps1
+Start-ScheduledTask -TaskName PC-Hotspot
+```
+
+Settings enables or disables the installed SYSTEM task. Remove it with `scripts\uninstall-task.ps1`. The watchdog stops sharing on engine failure. Check the last watchdog report with `build\pc-hotspot.exe status` if the browser disconnects.
+
+## Dashboard
+
+The dashboard is a Blood port of the original Python templates: Overview, Devices, Traffic, Requests, Network Settings and Routing Settings, plus the captive portal, its done page and the token sign-in. All pages, state, requests, the Traffic chart geometry, the WebGL2 shaders and the animated background are Blood (`dashboard/*.blood`). The browser build compiles the same view code to `surface.wasm`; `web/bridge.js` only passes bytes, makes the fetches Blood queues and issues the WebGL2 draw calls. The native window (`build\dashboard.exe`) uses the same view code. Use `--demo --page=traffic` or `/?demo&page=traffic` to open a page (`devices`, `traffic`, `requests`, `network`, `settings`, `portal`, `login`).
+
+In the browser you can select dashboard text such as Requests rows, device names, IPs and domains. Drag to select, double-click for a word, triple-click for a whole cell, Ctrl+A to select everything and Escape to clear. Copy with Ctrl+C or by right-clicking the selection and choosing Copy. Selection and highlighting are done in Blood (`ui.TextSelect` in the fork). JavaScript only measures glyph widths and writes the copied text to the clipboard.
+
+Windows Mobile Hotspot does not report per-device signal or download bytes, and apps cannot set its channel. Those cells show a dash. Per-device upload bytes come from the engine's packet counters, hotspot totals and throughput from the ICS adapter statistics. The gateway serves the sign-in page at http://192.168.137.1/portal. WireGuard profile setup and verification are described in [WireGuard routing](docs/wireguard.md).
+
+## Optional Tor routing
+
+Run `.\scripts\fetch-deps.ps1 -Tor` from the checkout before installing. Keep the verified `build\tor` directory beside the engine, including the licence files. The installer stages it when present. The engine owns the child in a kill-on-close Windows job and stores its state under `%ProgramData%\PC-Hotspot\tor`. Loopback ports 39050 (SOCKS) and 39053 (DNS) must be free. The dashboard and portal show bootstrap progress. A saved Tor route stays blocked during restart.
+
+Only the selected client's IPv4 TCP and filtered DNS A lookups use Tor. Other DNS types return no data. Client DNS uses authenticated SOCKS RESOLVE so the device's circuit isolation also covers DNS. Tailnet ranges, Tailscale services and listed DERP relay exceptions still apply. Public peer UDP follows route policy and may require relay fallback on restricted routes. These exceptions remain available before sign-in, as do local DHCP and the gateway page. Other UDP and IPv6 are blocked. Local filtering and request logs still apply. This does not give a browser Tor Browser's fingerprint protection.
+
+The engine terminates TCP in the packet path without a proxy listener on the hotspot interface. It limits the pool to 512 flows and each direction to 65,535 queued bytes per flow. Gaps prompt a cumulative ACK and the sender retransmits. The browser dashboard's Tor check queries check.torproject.org through SOCKS. Verify the phone independently after choosing Tor.
+
+| | |
+|---|---|
+| ![Overview](docs/overview.png) | ![Devices](docs/devices.png) |
+| ![Traffic](docs/traffic.png) | ![Requests](docs/requests.png) |
+| ![Network Settings](docs/network-settings.png) | ![Routing Settings](docs/routing-settings.png) |
+| ![Captive portal](docs/captive-portal.png) | ![Portal done](docs/portal-done.png) |
+| ![Sign in](docs/login.png) | |
+
+Screenshots use synthetic demo data.
+
+## Coverage and limits
+
+New clients use filtered mode. Per-device allows take priority over denies. Strict mode restricts domains to the allowlist. Off exempts a device. The resolver intercepts DNS, enforces SafeSearch and strips HTTPS/SVCB. HaGeZi, OISD, StevenBlack and Bon-Appetit feeds cover adult and bypass names. X4B, Tor exit and DoH address lists supplement port and TLS ClientHello checks. The engine blocks filtered UDP 443 and sends rate-limited rejections to known IPv4 hotspot clients so they can retry over TCP. Lists refresh daily with last-good caching. Only add trusted public HTTPS domain lists without embedded credentials. Custom text feeds need a final newline.
+
+Only clients on this PC hotspot are covered. Keep the Xfinity Wi-Fi password private. No packet flag identifies adult content. Disguised VPNs over 443, cellular data and content on allowed sites can bypass these controls. Use Screen Time, Family Link or Microsoft Family on devices too.
+
+See [verification and benchmark procedure](notes/engine-verification.md). Full-list throughput and RSS are pending verification. Python performance was not compared. [Last Python version](https://github.com/ethanrxla/PC-Hotspot/commit/c2be861). Phase 2 covers the Discord bot and AI traffic analysis.

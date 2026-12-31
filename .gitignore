@@ -228,3 +228,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Blood build, caches and downloaded dependencies
+.work/
+*.dll
+*.exe
+*.sys
+*.lib
+*.obj
+*.pdb
+*.zip
+
+*.conf
+*.key
+*.tar.gz

@@ -1,0 +1,18 @@
+Package {
+    name: "hotspot"
+    version: "0.1.0"
+    entry: "hotspot.main"
+    ffi: Ffi {
+        symbols: ["pc_*"]
+        windows: Link { c_sources: ["native/tor.c", "native/divert.c", "native/credentials.c"], libs: ["kernel32", "ws2_32", "psapi", "crypt32", "fwpuclnt"] }
+    }
+    deps: [
+        Dep { name: "trie", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

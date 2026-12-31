@@ -1,0 +1,151 @@
+namespace hotspot
+
+@derive(std.Json, Copy)
+priv struct Preferences { days: u64 = 7, alternate: bool = false }
+@derive(std.Json)
+priv struct Credentials { ssid: str, password: str }
+@derive(std.Json)
+priv struct Dashboard {
+    status: Status
+    blocked: u64
+    now: u64
+    clients: Vec<Client>
+    profiles: Vec<Profile>
+    events: Vec<Event>
+    feeds: Vec<FeedStatus>
+    prefs: Preferences
+    traffic: Traffic
+    routing: RoutingInfo = RoutingInfo {}
+}
+
+priv fn preferences(root: str) -> Preferences needs { std.sys.Fs } {
+    let p = read_json("$root/preferences.json", Preferences {})
+    if p.days >= 1 && p.days <= 30 { p } else { Preferences {} }
+}
+
+// Connected devices with the route each one is really using.
+priv fn routed_clients(root: str, profiles: Vec<Profile>, new_devices: str, options: RouteOptions) -> Vec<Client> needs { std.sys.Fs } {
+    let clients = read_json<Vec<Client>>("$root/devices.json", [])
+    for c in mut clients { c.route = effective_route(saved_route(profiles, c.mac), new_devices, options) }
+    clients
+}
+
+priv fn dashboard(root: str) -> Dashboard needs { Protection, std.sys.Fs, std.sys.Clock } {
+    let counters = read_json("$root/counters.json", Counters {})
+    let now = seconds()
+    let profiles = profiles_at(root) ?? []
+    let settings = routing_settings(root)
+    let options = route_options(root)
+    let clients = routed_clients(root, profiles, settings.new_devices, options)
+    Dashboard {
+        status: read_json("$root/status.json", Status {}),
+        blocked: if counters.day == now / 86400 { counters.blocked } else { 0 }, now,
+        clients,
+        profiles,
+        routing: RoutingInfo { new_devices: settings.new_devices.clone(), options },
+        events: tail(root),
+        feeds: read_json<Vec<FeedStatus>>("$root/lists.json", []),
+        prefs: preferences(root),
+        traffic: read_json("$root/traffic.json", Traffic {})
+    }
+}
+
+// Only serve exact, registered asset names. Never resolve a client path on disk.
+priv fn asset(id: u32) -> http.Response needs { std.sys.Fs } {
+    let file = match id {
+        20 => "index.html"
+        21 => "surface.wasm"
+        22 => "host.js"
+        23 => "window.js"
+        24 => "abi.js"
+        25 => "editor.js"
+        26 => "render.js"
+        27 => "trap.js"
+        28 => "bridge.js"
+        _ => return http.Response.status(404)
+    }
+    let mime = match id { 20 => "text/html; charset=utf-8", 21 => "application/wasm", _ => "text/javascript" }
+    let bytes = std.sys.Fs.read("build/web/$file") ?? return http.Response.status(404)
+    http.Response.bytes(200, move bytes).with_content_type(mime)
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+}
+
+priv fn configured_feeds(root: str) -> Vec<Feed> needs { std.sys.Fs } {
+    let all = feeds()
+    let urls = read_json<Vec<str>>("$root/custom.json", [])
+    for i in 0..urls.len() {
+        all.push(Feed { name: "custom-$i", url: urls[i].clone(), minimum: 1 })
+    }
+    all
+}
+
+priv fn valid_source(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() > 700 || url.len() < 12 { return false }
+    let parts = url[8..].clone().split("/")
+    let host = parts[0]
+    if !host.contains(".") || host.contains("@") || host.contains(":") || host.contains("?") { return false }
+    for i in 0..url.len() {
+        if url.byte(i) <= 32 || url.byte(i) >= 127 || url.byte(i) == 92 || url.byte(i) == 35 { return false }
+    }
+    true
+}
+
+priv shareable extern service Protection {
+    fn tor_status() -> i32 = "pc_tor_status"
+    fn seal(data: [u8], mut output: [u8]) -> u32 = "pc_protect"
+}
+
+priv fn settings(mut req: http.Request, root: str, win: str) -> http.Response needs { std.sys.Fs, std.sys.Process, Protection } {
+    let bad = http.Response.status(400)
+    let failed = http.Response.status(500)
+    match req.route_id {
+        10 => {
+            let p = req.json<Preferences>() ?? return bad
+            if p.days == 0 || p.days > 30 { return bad }
+            store_json("$root/preferences.json", p) ?? return failed
+        }
+        11 => {
+            let url = req.json<str>() ?? return bad
+            let urls = read_json<Vec<str>>("$root/custom.json", [])
+            if !valid_source(url) || urls.contains(url) || urls.len() >= 16 { return bad }
+            urls.push(move url)
+            store_json("$root/custom.json", urls) ?? return failed
+            std.sys.Fs.write_atomic("$root/refresh", "1") ?? return failed
+        }
+        12 => {
+            let input = req.json<Credentials>() ?? return bad
+            if input.ssid.len() > 32 || input.password.len() > 63 { return bad }
+            if input.ssid.is_empty() || (!input.password.is_empty() && input.password.len() < 8) { return bad }
+            for i in 0..input.ssid.len() {
+                if input.ssid.byte(i) < 32 || input.ssid.byte(i) == 127 { return bad }
+            }
+            for i in 0..input.password.len() {
+                if input.password.byte(i) < 32 || input.password.byte(i) > 126 { return bad }
+            }
+            if input.password.is_empty() {
+                // Rename only: the watchdog keeps the saved password, which
+                // only it can decrypt, and applies the new name on restart.
+                std.sys.Fs.write_atomic("$root/ap-rename", std.json.encode(input.ssid)) ?? return failed
+            } else {
+                let blob = Vec.filled<u8>(4096, 0)
+                let size = Protection.seal(std.json.encode(input), mut blob)
+                if size == 0 { return failed }
+                std.sys.Fs.write_atomic("$root/access-point.dpapi", blob[..size.to_u64()]) ?? return failed
+                if std.sys.Fs.exists("$root/ap-rename") ?? false { std.sys.Fs.remove("$root/ap-rename") ?? return failed }
+            }
+            // Restart only after the change is saved, so the new name applies.
+            std.sys.Fs.write_atomic("$root/restart", "1") ?? return failed
+        }
+        13 => {
+            let enable = req.json<bool>() ?? return bad
+            let cmd = std.sys.command(std.path.join(win, "System32/schtasks.exe"))
+            cmd.args = ["/Change", "/TN", "PC-Hotspot", if enable { "/ENABLE" } else { "/DISABLE" }]
+            let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            if result.is_none() { return failed }
+        }
+        _ => return bad
+    }
+    http.Response.json(200, "saved")
+}
