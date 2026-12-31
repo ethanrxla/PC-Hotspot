@@ -67,11 +67,15 @@ Settings enables or disables the installed SYSTEM task. Remove it with `scripts\
 
 ## Dashboard
 
-The dashboard is a Blood port of the original Python templates: Overview, Devices, Traffic, Requests, Network Settings and Routing Settings, plus the captive portal, its done page and the token sign-in. All pages, state, requests, the Traffic chart geometry, the WebGL2 shaders and the animated background are Blood (`dashboard/*.blood`). The browser build compiles the same view code to `surface.wasm`; `web/bridge.js` only passes bytes, makes the fetches Blood queues and issues the WebGL2 draw calls. The native window (`build\dashboard.exe`) uses the same view code. Use `--demo --page=traffic` or `/?demo&page=traffic` to open a page (`devices`, `traffic`, `requests`, `network`, `settings`, `portal`, `login`).
+The dashboard is a Blood port of the original Python templates: Overview, Devices, Traffic, Spectrum, Requests, Network Settings and Routing Settings, plus the captive portal, its done page and the token sign-in. All pages, state, requests, the Traffic chart geometry, the WebGL2 shaders and the animated background are Blood (`dashboard/*.blood`). The browser build compiles the same view code to `surface.wasm`; `web/bridge.js` only passes bytes, makes the fetches Blood queues and issues the WebGL2 draw calls. The native window (`build\dashboard.exe`) uses the same view code. Use `--demo --page=traffic` or `/?demo&page=traffic` to open a page (`devices`, `traffic`, `requests`, `network`, `settings`, `portal`, `login`).
 
 In the browser you can select dashboard text such as Requests rows, device names, IPs and domains. Drag to select, double-click for a word, triple-click for a whole cell, Ctrl+A to select everything and Escape to clear. Copy with Ctrl+C or by right-clicking the selection and choosing Copy. Selection and highlighting are done in Blood (`ui.TextSelect` in the fork). JavaScript only measures glyph widths and writes the copied text to the clipboard.
 
 Windows Mobile Hotspot does not report per-device signal or download bytes, and apps cannot set its channel. Those cells show a dash. Per-device upload bytes come from the engine's packet counters, hotspot totals and throughput from the ICS adapter statistics. The gateway serves the sign-in page at http://192.168.137.1/portal. WireGuard profile setup and verification are described in [WireGuard routing](docs/wireguard.md).
+
+### Spectrum
+
+The Spectrum page draws the Wi-Fi networks the PC can hear as a 3D scene: channel across, signal strength up, and the last 24 sweeps behind. Drag to rotate. The engine reads the list Windows already keeps (`native/wlan.c`, `src/spectrum.blood`) and Windows refreshes it about once a minute. Scan now asks for an extra sweep, at most one every eight seconds, because the hotspot shares the radio. A Wi-Fi card reports networks, not raw radio energy, so Bluetooth, cellular and other sources are not shown. Windows must allow desktop apps to use Location services. Names and addresses of nearby networks stay in `%ProgramData%\PC-Hotspot\spectrum.json`.
 
 ## Optional Tor routing
 

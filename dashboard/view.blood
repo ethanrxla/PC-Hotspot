@@ -183,9 +183,9 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>) {
         v.row("lab", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 18.0 } }) { mut v =>
             txt(mut v, "t", "Lab Network", 12.5, ui.FACE_MEDIUM, MUTED)
         }
-        let pages = ["Overview", "Devices", "Traffic", "Requests", "Network", "Routing"]
-        let labels = ["Overview", "Devices", "Traffic", "Requests", "Network Settings", "Routing Settings"]
-        let icons = ["\u{25A6}", "\u{25AD}", "\u{223F}", "\u{25CE}", "\u{2699}", "\u{2261}"]
+        let pages = ["Overview", "Devices", "Traffic", "Spectrum", "Requests", "Network", "Routing"]
+        let labels = ["Overview", "Devices", "Traffic", "Spectrum", "Requests", "Network Settings", "Routing Settings"]
+        let icons = ["\u{25A6}", "\u{25AD}", "\u{223F}", "\u{25B3}", "\u{25CE}", "\u{2699}", "\u{2261}"]
         for i in 0..pages.len() {
             let on = s.page == pages[i]
             let st = v.style(ui.Style {
@@ -249,6 +249,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             match s.page {
                 "Devices" => devices_page(s, mut v)
                 "Traffic" => traffic_page(s, mut v)
+                "Spectrum" => spectrum_page(s, mut v)
                 "Requests" => requests_page(s, mut v)
                 "Network" => network_page(s, mut v)
                 "Routing" => routing_page(s, mut v)

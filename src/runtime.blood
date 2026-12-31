@@ -96,7 +96,7 @@ priv fn shell_script(script: str) -> bool needs { std.sys.Env, std.sys.Process }
 }
 
 priv fn run_engine(root: str) -> u8
-    needs { Protection, Divert, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs,
+    needs { Protection, Divert, Wlan, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs,
         std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } {
     if !shell_script("prepare-data") {
         std.sys.Stdio.eprintln("Cannot secure ProgramData. Run elevated from the installation or checkout root.")
@@ -135,10 +135,12 @@ priv fn run_engine(root: str) -> u8
         let resolver = fork { dns_worker(jobs, answers) }
         let api = fork { run_api(listener, root, token, win) }
         let updater = fork { refresh(root, snapshots, win) }
+        let spectrum = fork { spectrum_worker(root) }
         let _ = capture(root, snapshots, indices, jobs, answers) ?? false
         std.tasks.Task.cancel(move resolver)
         std.tasks.Task.cancel(move api)
         std.tasks.Task.cancel(move updater)
+        std.tasks.Task.cancel(move spectrum)
     }
     std.sys.Stdio.eprintln("Engine stopped. Check the watchdog status.")
     1

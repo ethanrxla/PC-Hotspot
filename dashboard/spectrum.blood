@@ -1,0 +1,396 @@
+namespace dashboard
+
+// 3D view of the Wi-Fi bands: frequency across, signal strength up, older sweeps behind.
+// Blood projects every vertex; the browser draws the same flat triangles as the Traffic chart.
+
+// Mirrors of the engine's /api/spectrum JSON (src/spectrum.blood).
+@derive(std.Json)
+priv struct Network { ssid: str, mac: str, mhz: u32, center: u32, width: u32, dbm: i32, seen: u64 }
+@derive(std.Json, Copy)
+priv struct Peak { center: u32, width: u32, dbm: i32 }
+@derive(std.Json)
+priv struct Sweep { ts: u64, peaks: Vec<Peak> = [] }
+@derive(std.Json)
+priv struct Spectrum { error: str = "", networks: Vec<Network> = [], sweeps: Vec<Sweep> = [] }
+
+@derive(Copy)
+priv struct Camera { yaw: f32 = 0.42, pitch: f32 = 0.52, held: bool = false, x: f32 = 0.0, y: f32 = 0.0 }
+
+// One band: its MHz range, its place on the -1..1 axis and how many columns draw it.
+@derive(Copy)
+priv struct Band { from: f32, to: f32, x0: f32, x1: f32, cols: u64 }
+
+priv const ROWS: u64 = 24
+// Floor positions in front of the newest sweep where channel numbers and band names sit.
+priv const TICKS: f32 = -0.07
+priv const NAMES: f32 = -0.27
+priv const MESH_MAX: u64 = 122000
+
+priv fn bands() -> Vec<Band> {
+    [
+        Band { from: 2390.0, to: 2496.0, x0: -1.0, x1: -0.44, cols: 28 },
+        Band { from: 5150.0, to: 5895.0, x0: -0.36, x1: 0.40, cols: 44 },
+        Band { from: 5925.0, to: 7125.0, x0: 0.48, x1: 1.0, cols: 24 }
+    ]
+}
+
+priv fn band_of(mhz: u32) -> u64 { if mhz < 3000 { 0 } else if mhz < 5925 { 1 } else { 2 } }
+priv fn band_name(b: u64) -> str { match b { 0 => "2.4 GHz", 1 => "5 GHz", _ => "6 GHz" } }
+
+priv fn channel(mhz: u32) -> u32 {
+    if mhz == 2484 { return 14 }
+    if mhz < 3000 { return (std.num.max(mhz, 2407) - 2407) / 5 }
+    if mhz < 5925 { return (std.num.max(mhz, 5000) - 5000) / 5 }
+    (std.num.max(mhz, 5950) - 5950) / 5
+}
+
+// -95 dBm is the floor, -45 dBm the top.
+priv fn level(dbm: i32) -> f32 { std.num.clamp((dbm.to_f32() + 95.0) / 50.0, 0.0, 1.0) }
+
+// Height at one frequency: flat across the channel, falling off at its edges.
+priv fn height(peaks: Vec<Peak>, mhz: f32) -> f32 {
+    let top: f32 = 0.0
+    for p in peaks {
+        let u = (mhz - p.center.to_f32()) / (p.width.to_f32() * 0.56)
+        let u2 = u * u
+        if u2 < 1.0 { top = std.num.max(top, level(p.dbm) * (1.0 - u2 * u2 * u2)) }
+    }
+    top
+}
+
+@derive(Copy)
+priv struct Eye { sy: f32, cy: f32, sp: f32, cp: f32, x: f32, y: f32, s: f32 }
+
+// Scales and centers the scene so its box and labels stay inside w x h from every angle.
+priv fn eye(c: Camera, w: f32, h: f32) -> Eye {
+    let unit = Eye { sy: std.f32.sin(c.yaw), cy: std.f32.cos(c.yaw), sp: std.f32.sin(c.pitch), cp: std.f32.cos(c.pitch), x: 0.0, y: 0.0, s: 1.0 }
+    let lo = P { x: 100.0, y: 100.0 }
+    let hi = P { x: -100.0, y: -100.0 }
+    for x in [-1.0f32, 1.0] {
+        for up in [0.0f32, 1.0] {
+            for back in [NAMES, 1.0] {
+                let p = project(unit, x, up, back)
+                lo = P { x: std.num.min(lo.x, p.x), y: std.num.min(lo.y, p.y) }
+                hi = P { x: std.num.max(hi.x, p.x), y: std.num.max(hi.y, p.y) }
+            }
+        }
+    }
+    let s = std.num.max(1.0, std.num.min((w - 130.0) / (hi.x - lo.x), (h - 50.0) / (hi.y - lo.y)))
+    Eye { sy: unit.sy, cy: unit.cy, sp: unit.sp, cp: unit.cp, s, x: w * 0.5 - (lo.x + hi.x) * 0.5 * s, y: h * 0.5 - (lo.y + hi.y) * 0.5 * s }
+}
+
+// x is -1..1 across the bands, up is 0..1, back is 0 (now) to 1 (oldest).
+priv fn project(e: Eye, x: f32, up: f32, back: f32) -> P {
+    let px = x * 1.25
+    let pz = (back * 2.0 - 1.0) * 0.8
+    let py = up * 0.72
+    let rx = px * e.cy + pz * e.sy
+    let rz = pz * e.cy - px * e.sy
+    let f = 3.8 / (3.8 + rz * e.cp - py * e.sp)
+    P { x: e.x + rx * f * e.s, y: e.y - (py * e.cp + rz * e.sp) * f * e.s }
+}
+
+priv fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let k = std.num.clamp(t, 0.0, 1.0)
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let x = ((a >> shift) & 255).to_f32()
+        let y = ((b >> shift) & 255).to_f32()
+        out = out | ((x + (y - x) * k).to_u32() << shift)
+    }
+    out
+}
+
+priv fn ramp(v: f32) -> u32 {
+    if v < 0.35 { return blend(0x2a0810, 0x9c0a22, v / 0.35) }
+    if v < 0.6 { return blend(0x9c0a22, BLOOD, (v - 0.35) / 0.25) }
+    if v < 0.8 { return blend(BLOOD, GOLD, (v - 0.6) / 0.2) }
+    blend(GOLD, 0xfff3cf, (v - 0.8) / 0.2)
+}
+
+priv fn lit(v: f32, fade: f32, shade: f32) -> u32 { blend(blend(ramp(v), VOID, fade), VOID, shade) }
+
+priv fn segment(mut m: Vec<f32>, a: P, b: P, half: f32, rgb: u32, alpha: f32) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.001 { return }
+    let n = P { x: -dy / len * half, y: dx / len * half }
+    quad(mut m, off(a, n, 1.0), off(b, n, 1.0), off(b, n, -1.0), off(a, n, -1.0), rgb, alpha, alpha, alpha, alpha)
+}
+
+// Labels turn with the scene, so they are drawn as strokes on a 2 x 4 grid: x0 y0 x1 y1 per stroke.
+priv fn glyph(c: u8) -> str {
+    match c {
+        '0' | 'O' => "0020202424040400"
+        '1' | 'I' => "1014"
+        '2' => "00202022220202040424"
+        '3' => "0020202402220424"
+        '4' => "000202222024"
+        '5' => "20000002022222242404"
+        '6' => "20000004042424222202"
+        '7' => "00202014"
+        '8' => "00202024240404000222"
+        '9' => "22020200002020242404"
+        '.' => "1314"
+        '-' => "0222"
+        'G' => "20000004042424222212"
+        'H' => "000420240222"
+        'z' => "022222040424"
+        'C' => "200000040424"
+        'd' => "2024022202040424"
+        'B' => "00101021211202121223231414040004"
+        'm' => "0204022212142224"
+        'N' => "000400242420"
+        'W' => "0004041313242420"
+        'M' => "0004001212202024"
+        _ => ""
+    }
+}
+
+priv fn grid_point(g: str, i: u64, x: f32, y: f32, unit: f32) -> P {
+    P { x: x + (g.byte(i) - '0').to_f32() * unit, y: y + (g.byte(i + 1) - '0').to_f32() * unit }
+}
+
+// anchor 0 starts at x, 1 centers on x, 2 ends at x. y is the middle of the text.
+priv fn label(mut m: Vec<f32>, text: str, at: P, size: f32, anchor: u8, rgb: u32) {
+    let unit = size / 4.0
+    let step = unit * 3.3
+    let wide = text.len().to_f32() * step - unit * 1.3
+    let x = at.x - match anchor { 0 => 0.0, 1 => wide / 2.0, _ => wide }
+    let y = at.y - size / 2.0
+    for i in 0..text.len() {
+        let g = glyph(text.byte(i))
+        for k in 0..g.len() / 4 {
+            segment(mut m, grid_point(g, k * 4, x, y, unit), grid_point(g, k * 4 + 2, x, y, unit), 0.85, rgb, 1.0)
+        }
+        x += step
+    }
+}
+
+priv fn spectrum_mesh(sp: Spectrum, c: Camera, w: f32, h: f32) -> Vec<f32> {
+    let m: Vec<f32> = []
+    if w < 8.0 || h < 8.0 { return m }
+    let e = eye(c, w, h)
+    let all = bands()
+    // Back wall guides and the floor grid.
+    for dbm in [-50i32, -60, -70, -80, -90] {
+        for b in all { segment(mut m, project(e, b.x0, level(dbm), 1.0), project(e, b.x1, level(dbm), 1.0), 0.5, MUTED, 0.16) }
+    }
+    for b in all {
+        quad(mut m, project(e, b.x0, 0.0, 1.0), project(e, b.x1, 0.0, 1.0), project(e, b.x1, 0.0, 0.0), project(e, b.x0, 0.0, 0.0), 0x16060a, 0.85, 0.85, 0.85, 0.85)
+        for k in 0..5 {
+            let t = k.to_f32() / 4.0
+            let x = b.x0 + (b.x1 - b.x0) * t
+            segment(mut m, project(e, x, 0.0, 0.0), project(e, x, 0.0, 1.0), 0.5, EDGE, 0.8)
+            segment(mut m, project(e, b.x0, 0.0, t), project(e, b.x1, 0.0, t), 0.5, EDGE, 0.8)
+        }
+    }
+    // Heights, newest sweep first.
+    let n = sp.sweeps.len()
+    let rows: Vec<Vec<f32>> = []
+    for r in 0..std.num.min(ROWS, n) {
+        let line: Vec<f32> = []
+        for b in all {
+            for k in 0..b.cols + 1 { line.push(height(sp.sweeps[n - 1 - r].peaks, b.from + (b.to - b.from) * k.to_f32() / b.cols.to_f32())) }
+        }
+        rows.push(move line)
+    }
+    // Far to near, so nearer hills cover the ones behind. Leaning left or right decides the column order.
+    let depth = (ROWS - 1).to_f32()
+    let flip = e.sy < 0.0
+    for i in 0..rows.len() {
+        let r = rows.len() - 1 - i
+        let near = r.to_f32() / depth
+        let far = std.num.min(near + 1.0 / depth, 1.0)
+        let fade = near * 0.6
+        for bi in 0..all.len() {
+            let ix = if flip { all.len() - 1 - bi } else { bi }
+            let b = all[ix]
+            let base: u64 = 0
+            for q in 0..ix { base += all[q].cols + 1 }
+            for ki in 0..b.cols {
+                let k = if flip { b.cols - 1 - ki } else { ki }
+                let a0 = rows[r][base + k]
+                let a1 = rows[r][base + k + 1]
+                let last = r + 1 == rows.len()
+                let b0 = if last { 0.0f32 } else { rows[r + 1][base + k] }
+                let b1 = if last { 0.0f32 } else { rows[r + 1][base + k + 1] }
+                if m.len() > MESH_MAX || (a0 + a1 + b0 + b1) < 0.001 { continue }
+                let x0 = b.x0 + (b.x1 - b.x0) * k.to_f32() / b.cols.to_f32()
+                let x1 = b.x0 + (b.x1 - b.x0) * (k + 1).to_f32() / b.cols.to_f32()
+                let pa = project(e, x0, a0, near)
+                let pb = project(e, x1, a1, near)
+                // Light from the left: rising slopes are brighter than falling ones.
+                let shade = 0.30 - std.num.clamp((a1 - a0) * 1.4, -0.3, 0.3)
+                if !last {
+                    let pc = project(e, x1, b1, far)
+                    let pd = project(e, x0, b0, far)
+                    vertex(mut m, pa, lit(a0, fade, shade), 1.0)
+                    vertex(mut m, pb, lit(a1, fade, shade), 1.0)
+                    vertex(mut m, pc, lit(b1, fade, shade), 1.0)
+                    vertex(mut m, pa, lit(a0, fade, shade), 1.0)
+                    vertex(mut m, pc, lit(b1, fade, shade), 1.0)
+                    vertex(mut m, pd, lit(b0, fade, shade), 1.0)
+                }
+                if r == 0 {
+                    // The newest sweep closes the front like a cut face.
+                    let fa = project(e, x0, 0.0, 0.0)
+                    let fb = project(e, x1, 0.0, 0.0)
+                    vertex(mut m, pa, lit(a0 * 0.8, fade, shade), 0.94)
+                    vertex(mut m, pb, lit(a1 * 0.8, fade, shade), 0.94)
+                    vertex(mut m, fb, 0x1a060b, 0.94)
+                    vertex(mut m, pa, lit(a0 * 0.8, fade, shade), 0.94)
+                    vertex(mut m, fb, 0x1a060b, 0.94)
+                    vertex(mut m, fa, 0x1a060b, 0.94)
+                }
+                if a0 + a1 > 0.001 {
+                    segment(mut m, pa, pb, if r == 0 { 1.2 } else { 0.55 }, blend(ramp((a0 + a1) * 0.5 + 0.22), VOID, fade), if r == 0 { 1.0 } else { 0.75 })
+                }
+            }
+        }
+    }
+    let marks = [2412u32, 2437, 2462, 5180, 5500, 5785, 5975, 6415, 6895]
+    for mhz in marks {
+        let b = all[band_of(mhz)]
+        let x = b.x0 + (b.x1 - b.x0) * (mhz.to_f32() - b.from) / (b.to - b.from)
+        let p = project(e, x, 0.0, 0.0)
+        segment(mut m, p, project(e, x, 0.0, -0.025), 0.6, MUTED, 0.8)
+        label(mut m, "${channel(mhz)}", project(e, x, 0.0, TICKS), 10.0, 1, MUTED)
+    }
+    for i in 0..all.len() {
+        label(mut m, band_name(i), project(e, (all[i].x0 + all[i].x1) / 2.0, 0.0, NAMES), 13.0, 1, INK)
+    }
+    // Signal scale on the outer edge that faces away from the hills.
+    let side: f32 = if flip { 1.0 } else { -1.0 }
+    for dbm in [-50i32, -70, -90] {
+        let p = project(e, side, level(dbm), 0.0)
+        label(mut m, "$dbm", P { x: p.x + side * 12.0, y: p.y }, 10.0, if flip { 0 } else { 2 }, MUTED)
+    }
+    let top = project(e, side, 1.0, 0.0)
+    segment(mut m, project(e, side, 0.0, 0.0), top, 0.6, MUTED, 0.6)
+    label(mut m, "dBm", P { x: top.x, y: top.y - 14.0 }, 10.0, 1, MUTED)
+    let now = project(e, -side, 0.0, 0.0)
+    label(mut m, "NOW", P { x: now.x - side * 12.0, y: now.y }, 10.0, if flip { 2 } else { 0 }, MUTED)
+    if n > 1 {
+        let mins = (sp.sweeps[n - 1].ts - std.num.min(sp.sweeps[n - 1].ts, sp.sweeps[n - std.num.min(n, ROWS)].ts)) / 60
+        let at = project(e, -side, 0.0, (std.num.min(n, ROWS) - 1).to_f32() / depth)
+        if mins > 0 { label(mut m, "$mins MIN", P { x: at.x - side * 12.0, y: at.y }, 10.0, if flip { 2 } else { 0 }, MUTED) }
+    }
+    m
+}
+
+priv fn turn(mut c: Camera, x: f32, y: f32) {
+    c.yaw = std.num.clamp(c.yaw - (x - c.x) * 0.006, -1.15, 1.15)
+    c.pitch = std.num.clamp(c.pitch + (y - c.y) * 0.005, 0.12, 1.30)
+    c.x = x
+    c.y = y
+}
+
+priv fn by_strength(all: Vec<Network>) -> Vec<Network> {
+    let out = all.clone()
+    out.sort_by({ a, b => b.dbm.cmp(a.dbm) })
+    out
+}
+
+priv fn signal_color(dbm: i32) -> u32 { if dbm >= -60 { SAFE } else if dbm >= -75 { GOLD } else { MUTED } }
+
+priv fn spectrum_page(s: State, mut v: ui.View<Msg>) {
+    let sp = s.spectrum
+    v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        page_head(mut v, "Spectrum", "Wi-Fi signals this PC's antennas can hear. Windows sweeps the bands about once a minute.")
+        button(mut v, "reset", "Reset view", 0, .ResetView)
+        button(mut v, "scan", "Scan now", 1, .Scan)
+    }
+    if !sp.error.is_empty() { txt(mut v, "error", sp.error, 13.5, ui.FACE_MEDIUM, BLOOD) }
+    let cs = card_style(mut v, s.glass)
+    v.col("scenecard", ui.Box { style: cs }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 18.0, pad: ui.Insets.xy(20.0, 14.0) }) { mut v =>
+            txt(mut v, "title", "Signal strength by channel over time", 15.0, ui.FACE_SEMIBOLD, INK)
+            v.space()
+            txt(mut v, "hint", if s.glass { "Drag to rotate" } else { "Open the browser dashboard for the 3D view" }, 12.5, ui.FACE_REGULAR, MUTED)
+        }
+        divider(mut v, "rule")
+        if s.glass { v.surface("scene", 1, .Fill, .Fixed(440.0)) }
+    }
+    v.row("tiles", ui.Box { gap: 16.0 }) { mut v =>
+        for b in 0..3 {
+            let count: u64 = 0
+            let best: i32 = -128
+            for n in sp.networks {
+                if band_of(n.mhz) == b {
+                    count += 1
+                    best = std.num.max(best, n.dbm)
+                }
+            }
+            tile(mut v, s.glass, "b$b", Tile { label: band_name(b), value: if count == 0 { "No signal" } else { "$best dBm" },
+                sub: if count == 0 { "Nothing heard on this band" } else { "strongest of $count network${if count == 1 { "" } else { "s" }}" },
+                color: if count == 0 { MUTED } else { signal_color(best) }, size: 24.0 })
+        }
+    }
+    v.col("list", ui.Box { style: cs, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+        card_head(mut v, "Networks in range")
+        v.row("th", ui.Box { gap: 12.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+            cell(mut v, "name", "NETWORK", 0.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "band", "BAND", 80.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "ch", "CHANNEL", 80.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "width", "WIDTH", 80.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "dbm", "SIGNAL", 90.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+            cell(mut v, "seen", "LAST HEARD", 100.0, 11.0, ui.FACE_SEMIBOLD, MUTED)
+        }
+        if sp.networks.is_empty() {
+            v.row("empty", ui.Box { justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+                txt(mut v, "t", "No networks heard yet", 13.5, ui.FACE_REGULAR, MUTED)
+            }
+        }
+        let i: u64 = 0
+        for n in by_strength(sp.networks) {
+            divider(mut v, "r$i")
+            v.row_ix(i, ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                v.col("name", ui.Box { gap: 2.0 }) { mut v =>
+                    txt(mut v, "ssid", if n.ssid.is_empty() { "Hidden network" } else { n.ssid.clone() }, 13.5, ui.FACE_SEMIBOLD, if n.ssid.is_empty() { MUTED } else { INK })
+                    txt(mut v, "mac", n.mac, 11.5, ui.FACE_MONO, PINK)
+                }
+                cell(mut v, "band", band_name(band_of(n.mhz)), 80.0, 13.5, ui.FACE_REGULAR, INK)
+                cell(mut v, "ch", "${channel(n.mhz)}", 80.0, 13.5, ui.FACE_REGULAR, INK)
+                cell(mut v, "width", "${n.width} MHz", 80.0, 13.5, ui.FACE_REGULAR, MUTED)
+                cell(mut v, "dbm", "${n.dbm} dBm", 90.0, 13.5, ui.FACE_MEDIUM, signal_color(n.dbm))
+                cell(mut v, "seen", ago(s.data.now, n.seen), 100.0, 13.5, ui.FACE_REGULAR, MUTED)
+            }
+            i += 1
+        }
+    }
+    lines(mut v, "foot", [
+        "Each hill is a channel in use, as tall as its strongest network. The front edge is the latest sweep.",
+        "A Wi-Fi card reports networks, not raw radio energy, so Bluetooth, cellular and microwave ovens do not show up here."
+    ], 12.0, MUTED)
+}
+
+priv fn wobble(k: u64, seed: u64) -> i32 { ((k * seed + seed) % 7).to_i32() - 3 }
+
+priv fn demo_sweep(ts: u64, k: u64) -> Sweep {
+    Sweep { ts, peaks: [
+        Peak { center: 2412, width: 20, dbm: -60 + wobble(k, 3) }, Peak { center: 2437, width: 20, dbm: -53 + wobble(k, 5) },
+        Peak { center: 2462, width: 20, dbm: -66 + wobble(k, 2) }, Peak { center: 5210, width: 80, dbm: -58 + wobble(k, 4) },
+        Peak { center: 5530, width: 80, dbm: -79 + wobble(k, 6) }, Peak { center: 5775, width: 80, dbm: -67 + wobble(k, 5) },
+        Peak { center: 6345, width: 160, dbm: -72 + wobble(k, 3) }
+    ] }
+}
+
+priv fn demo_spectrum() -> Spectrum {
+    let s = Spectrum {}
+    let now = DEMO_NOW
+    for k in 0..ROWS { s.sweeps.push(demo_sweep(now - (ROWS - 1 - k) * 60, k)) }
+    let names = ["Lab Network demo", "Cafe demo", "", "Studio demo", "Office demo", "Upstairs demo", "Studio demo 6E"]
+    let mhz = [2437u32, 2412, 2462, 5220, 5785, 5500, 6295]
+    let peaks = s.sweeps[ROWS - 1].peaks.clone()
+    for i in 0..names.len() {
+        for p in peaks {
+            if band_of(p.center) == band_of(mhz[i]) && p.center + p.width / 2 >= mhz[i] && p.center <= mhz[i] + p.width / 2 {
+                s.networks.push(Network { ssid: names[i].clone(), mac: "02:00:5e:20:00:0$i", mhz: mhz[i], center: p.center, width: p.width, dbm: p.dbm, seen: now - i * 4 })
+                break
+            }
+        }
+    }
+    s
+}

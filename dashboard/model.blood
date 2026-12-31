@@ -108,6 +108,8 @@ priv struct State {
     polling: bool = false
     reduced: bool = false
     bar: Bar = Bar {}
+    spectrum: Spectrum = Spectrum {}
+    camera: Camera = Camera {}
 }
 
 priv enum Msg {
@@ -115,7 +117,7 @@ priv enum Msg {
     Edit(str), Alias(str, str), Route(str, str), Apply(str), Mode(str, str), BlockVpn(str, bool), Domain(str), Allow, Deny,
     Kind(str), Result(str), Client(str), Search(str), Pause, Clear, Block(str, str), Unblock(str, str),
     Ssid(str), Password(str), ShowPassword, Wifi, Url(str), AddList, UpdateLists,
-    DefaultRoute(str), SaveRouting, TorCheck, Preview, Choose(str), Place(str), Connect, Tick
+    DefaultRoute(str), SaveRouting, TorCheck, Preview, Choose(str), Place(str), Connect, Tick, Scan, ResetView
 }
 
 // Masked text fields show bullets. Typing appends, deleting trims, pasting over bullets appends.
@@ -212,6 +214,7 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
             s.page = page
             s.password = ""
             s.notice = ""
+            if s.page == "Spectrum" { poll_spectrum(mut s) }
         }
         .Token(value) => s.token = unmask(s.token, value, s.token_shown)
         .ShowToken => s.token_shown = !s.token_shown
@@ -304,6 +307,14 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
                 s.tor_note = "Checking..."
             }
         }
+        .Scan => {
+            if s.demo { s.notice = DEMO }
+            else {
+                send(mut s, "POST", "spectrum/scan", "")
+                s.notice = "Scanning. New signals appear in a few seconds."
+            }
+        }
+        .ResetView => s.camera = Camera {}
         .Preview => s.page = "Portal"
         .Choose(value) => s.choice = value
         .Place(value) => s.place = value
@@ -316,7 +327,11 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         }
         .Tick => {
             if s.demo { demo_step(mut s.data) }
-            else { poll_dashboard(mut s) }
+            else {
+                let idle = s.queue.is_empty()
+                poll_dashboard(mut s)
+                if s.page == "Spectrum" && idle { poll_spectrum(mut s) }
+            }
         }
     }
     if tick || !s.polling {
@@ -335,6 +350,10 @@ priv fn take(mut s: State) -> Option<Request> {
 }
 
 // status is the HTTP status, 0 when the request did not complete.
+priv fn poll_spectrum(mut s: State) {
+    if s.online && !s.demo { send(mut s, "GET", "spectrum", "") }
+}
+
 priv fn poll_dashboard(mut s: State) {
     if s.online && !s.demo && s.queue.is_empty() && s.sent.is_empty() { send(mut s, "GET", "dashboard", "") }
 }
@@ -375,6 +394,12 @@ priv fn receive(mut s: State, id: u64, status: u32, body: str) {
             s.data = data
             s.online = true
         }
+        "spectrum" => {
+            if ok && (try std.json.decode<Spectrum>(body)) is .Ok(data) { s.spectrum = data }
+        }
+        "spectrum/scan" => {
+            if !ok { s.notice = "The scan could not start." }
+        }
         "route" | "routing/default" | "route/tor-check" | "portal/choose" => {
             // The engine explains refusals (Tor not installed, no WireGuard profile) in the body.
             let said = std.json.decode<str>(body) ?? ""
@@ -402,6 +427,7 @@ priv fn boot(mut s: State, query: str) {
     for part in q.split("&") {
         if part == "demo" {
             s.data = demo_data()
+            s.spectrum = demo_spectrum()
             s.demo = true
             s.online = true
             if s.page == "Login" { s.page = "Overview" }
@@ -415,6 +441,7 @@ priv fn boot(mut s: State, query: str) {
             s.page = match part[5..].clone() {
                 "devices" => "Devices"
                 "traffic" => "Traffic"
+                "spectrum" => "Spectrum"
                 "requests" => "Requests"
                 "network" => "Network"
                 "settings" => "Routing"
