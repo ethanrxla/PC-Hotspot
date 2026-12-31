@@ -98,7 +98,7 @@ priv fn spectrum_worker(root: str) -> bool needs { Wlan, std.sys.Fs, std.sys.Clo
             }
         }
         let n = Wlan.read(mut buffer, 0)
-        if n < 0 { s.error = wlan_error(n) } else {
+        if n < 0 || n.to_u64() > buffer.len() { s.error = wlan_error(n) } else {
             s.error = ""
             s.networks = wlan_networks(buffer[..n.to_u64()])
             let last = if s.sweeps.is_empty() { 0 } else { s.sweeps[s.sweeps.len() - 1].ts }

@@ -11,6 +11,13 @@ typedef struct { UINT16 center, width; } Span;
 static void put32(BYTE *p, UINT32 v) { p[0] = (BYTE)v; p[1] = (BYTE)(v >> 8); p[2] = (BYTE)(v >> 16); p[3] = (BYTE)(v >> 24); }
 static UINT16 channel5(BYTE ch) { return (UINT16)(5000 + 5 * ch); }
 
+// Always negative. Some WLAN calls return an HRESULT, whose top bit would flip the sign.
+static INT32 failure(DWORD err) {
+    if ((err & 0xffff0000) == 0x80070000) err &= 0xffff;
+    err &= 0x7fffffff;
+    return -(INT32)(err ? err : ERROR_GEN_FAILURE);
+}
+
 // The channel a network occupies, from its HT, VHT and HE operation elements.
 static Span span(UINT32 mhz, const BYTE *ie, size_t n) {
     Span ht = {(UINT16)mhz, 20}, wide = {0, 0};
@@ -46,7 +53,7 @@ INT32 pc_wlan(BYTE *out, size_t cap, INT32 scan) {
     HANDLE h = NULL;
     DWORD version = 0;
     DWORD err = WlanOpenHandle(2, NULL, &version, &h);
-    if (err) return -(INT32)err;
+    if (err) return failure(err);
     PWLAN_INTERFACE_INFO_LIST cards = NULL;
     size_t used = 0;
     err = WlanEnumInterfaces(h, NULL, &cards);
@@ -76,5 +83,5 @@ INT32 pc_wlan(BYTE *out, size_t cap, INT32 scan) {
     }
     if (cards) WlanFreeMemory(cards);
     WlanCloseHandle(h, NULL);
-    return err ? -(INT32)err : (INT32)used;
+    return err ? failure(err) : (INT32)used;
 }
