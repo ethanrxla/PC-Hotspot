@@ -1,0 +1,52 @@
+namespace hotspot
+
+// Throughput and per-device byte counters for the dashboard Traffic page.
+@derive(std.Json, Copy)
+priv struct Sample { ts: u64, rx: u64, tx: u64 }
+
+@derive(std.Json)
+priv struct DeviceTraffic {
+    mac: str
+    // Bytes the device sent through the hotspot, counted on captured packets since engine start.
+    up: u64 = 0
+    // When the device was first seen connected in this session, 0 while disconnected.
+    first: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Traffic { since: u64 = 0, samples: Vec<Sample> = [], devices: Vec<DeviceTraffic> = [] }
+
+priv const SAMPLES: u64 = 61
+
+priv fn count_upload(mut t: Traffic, mac: str, bytes: u64) {
+    if mac.is_empty() { return }
+    for d in mut t.devices {
+        if d.mac == mac {
+            d.up += bytes
+            return
+        }
+    }
+    if t.devices.len() < 4096 { t.devices.push(DeviceTraffic { mac: mac.clone(), up: bytes }) }
+}
+
+// Called once per engine second with the latest watchdog status and client list.
+priv fn traffic_tick(mut t: Traffic, status: Status, clients: Vec<Client>, now: u64) {
+    if t.since == 0 { t.since = now }
+    if status.hotspot && (status.rx > 0 || status.tx > 0) {
+        let fresh = if t.samples.is_empty() { true } else { now >= t.samples[t.samples.len() - 1].ts + 2 }
+        if fresh {
+            t.samples.push(Sample { ts: now, rx: status.rx, tx: status.tx })
+            if t.samples.len() > SAMPLES { t.samples = t.samples.slice(t.samples.len() - SAMPLES, t.samples.len()) }
+        }
+    }
+    for d in mut t.devices {
+        let on = false
+        for c in clients { if c.mac == d.mac { on = true } }
+        if !on { d.first = 0 } else if d.first == 0 { d.first = now }
+    }
+    for c in clients {
+        let known = false
+        for d in t.devices { if d.mac == c.mac { known = true } }
+        if !known && t.devices.len() < 4096 { t.devices.push(DeviceTraffic { mac: c.mac.clone(), first: now }) }
+    }
+}

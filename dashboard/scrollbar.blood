@@ -1,0 +1,48 @@
+namespace dashboard
+
+// The page's scrollbar. browser.blood reads the page's scroll range after each step and routes the
+// pointer here; view.blood draws the thumb. Lengths are in points, measured from the track's top.
+priv const BAR_W: f32 = 16.0
+priv const THUMB_MIN: f32 = 44.0
+
+@derive(Copy, Eq)
+priv struct Bar {
+    at: f32 = 0.0
+    most: f32 = 0.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    h: f32 = 0.0
+    hot: bool = false
+    held: bool = false
+    grab: f32 = 0.0
+}
+
+priv fn bar_shown(b: Bar) -> bool { b.most > 0.5 && b.h > THUMB_MIN }
+
+priv fn bar_thumb_h(b: Bar) -> f32 {
+    let h = b.h * b.h / (b.h + b.most)
+    if h < THUMB_MIN { THUMB_MIN } else { h }
+}
+
+priv fn limit(v: f32, most: f32) -> f32 { if v < 0.0 { 0.0 } else if v > most { most } else { v } }
+
+priv fn bar_thumb_y(b: Bar) -> f32 {
+    if !bar_shown(b) { return 0.0 }
+    (b.h - bar_thumb_h(b)) * limit(b.at, b.most) / b.most
+}
+
+priv fn bar_over(b: Bar, x: f32, y: f32) -> bool {
+    bar_shown(b) && x >= b.x && x < b.x + BAR_W && y >= b.y && y < b.y + b.h
+}
+
+// Where along the thumb a press holds it. A press on the track holds the thumb's middle.
+priv fn bar_press(b: Bar, y: f32) -> f32 {
+    let into = y - b.y - bar_thumb_y(b)
+    if into >= 0.0 && into <= bar_thumb_h(b) { into } else { bar_thumb_h(b) * 0.5 }
+}
+
+// The page offset that puts the held thumb under the pointer.
+priv fn bar_offset(b: Bar, y: f32) -> f32 {
+    if !bar_shown(b) { return 0.0 }
+    limit((y - b.y - b.grab) * b.most / (b.h - bar_thumb_h(b)), b.most)
+}

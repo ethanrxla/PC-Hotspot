@@ -4,7 +4,7 @@ Package {
     entry: "hotspot.main"
     ffi: Ffi {
         symbols: ["pc_*"]
-        windows: Link { c_sources: ["native/divert.c"], libs: ["kernel32", "psapi"] }
+        windows: Link { c_sources: ["native/tor.c", "native/divert.c", "native/credentials.c"], libs: ["kernel32", "ws2_32", "psapi", "crypt32", "fwpuclnt"] }
     }
     deps: [
         Dep { name: "trie", source: .Blood, caps: [] }

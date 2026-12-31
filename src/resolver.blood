@@ -14,6 +14,7 @@ priv struct DnsEntry {
 }
 
 pub struct Resolver {
+    alternate: bool = false
     priv entries: Vec<DnsEntry> = []
     priv next: u64 = 0
 }
@@ -102,7 +103,8 @@ pub fn resolve(mut cache: Resolver, q: DnsQuery, target: str) -> Vec<u8>
     if wire.is_empty() { return dns_fail(q) }
     let primary = std.sys.Ipv4Addr.from_octets([1, 1, 1, 3])
     let secondary = std.sys.Ipv4Addr.from_octets([1, 0, 0, 3])
-    for ip in [primary, secondary] {
+    let order = if cache.alternate { [secondary, primary] } else { [primary, secondary] }
+    for ip in order {
         let server = std.sys.SocketAddr.v4(ip, 53)
         let .Some(raw) = resolver_try(server, wire) else { continue }
         let .Some(answer) = dns_answer(q, target, raw) else { continue }
