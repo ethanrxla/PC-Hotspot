@@ -1,8 +1,21 @@
 namespace hotspot
 
 priv extern service Divert {
+    fn tor_start(root: std.ffi.CStr, socks: u16, dns: u16) -> i32 = "pc_tor_start"
+    fn tor_stop() = "pc_tor_stop"
+    fn tor_read(mut data: [u8], pct: i32) -> i32 = "pc_tor_read"
+    fn tor_socket(port: u16) -> u64 = "pc_tor_socket"
+    fn tor_write(fd: u64, data: [u8]) -> i32 = "pc_tor_write"
+    fn tor_recv(fd: u64, mut data: [u8]) -> i32 = "pc_tor_recv"
+    fn tor_close(fd: u64) = "pc_tor_close"
+    fn tor_poll(active: i32) = "pc_tor_poll"
+    fn queued_reply(mut packet: [u8], index: u32) -> i32 = "pc_queued_reply"
+    fn wg_config(mut slot: u64, data: [u8], mut info: [u8]) -> u32 = "pc_wg_config"
+    fn wg_packet(slot: u64, mut data: [u8], send: i32) -> u32 = "pc_wg_packet"
+    fn guard(clients: [u8], exempt: [u8]) -> u32 = "pc_guard"
     fn rss() -> u64 = "pc_rss"
     fn pid() -> u32 = "pc_pid"
+    fn retry_delay() = "pc_retry_delay"
     fn watch() -> i32 = "pc_watch"
     fn open(dry: i32, network: std.ffi.CStr, forward: std.ffi.CStr) -> u32 = "pc_open"
     fn close() = "pc_close"
@@ -18,7 +31,8 @@ priv fn open_driver(indices: Vec<u32>, dry: i32) -> u32 needs { Divert } {
         if i > 0 { filter.push(" or (ipv6 and ifIdx == $i)") }
     }
     provide { std.mem.Arena } {
-        let network = std.ffi.CStr.from_str("inbound and ($filter)") ?? return 13
+        // Outbound: only the sharing service's DHCP replies, see dhcp_dns.
+        let network = std.ffi.CStr.from_str("(inbound and ($filter)) or (outbound and ip.SrcAddr == $GATEWAY_IP and udp.SrcPort == 67)") ?? return 13
         let forward = std.ffi.CStr.from_str(filter) ?? return 13
         Divert.open(dry, network, forward)
     }

@@ -2,7 +2,7 @@ namespace dashboard
 
 // Mirrors of the engine's /api/dashboard JSON (src/dashboard.blood, src/control.blood, src/traffic.blood).
 @derive(std.Json)
-priv struct Client { mac: str, ip: str, hostname: str, vendor: str, ipv6: Vec<str> = [] }
+priv struct Client { mac: str, ip: str, hostname: str, vendor: str, route: str = "portal", ipv6: Vec<str> = [] }
 @derive(std.Json)
 priv struct Status {
     hotspot: bool = false
@@ -17,9 +17,21 @@ priv struct Status {
     tx: u64 = 0
 }
 @derive(std.Json)
-priv struct Policy { mode: str = "filtered", allow: Vec<str> = [], deny: Vec<str> = [] }
+priv struct Policy { mode: str = "filtered", block_vpn: bool = true, allow: Vec<str> = [], deny: Vec<str> = [] }
 @derive(std.Json)
-priv struct Profile { mac: str, policy: Policy = Policy {}, alias: str = "" }
+priv struct Profile { mac: str, policy: Policy = Policy {}, alias: str = "", route: str = "" }
+@derive(std.Json)
+priv struct WgProfile { name: str, endpoint: str = "", ready: bool = false, idle: bool = false, note: str = "Connecting" }
+@derive(std.Json)
+priv struct RouteOptions {
+    tor: bool = false
+    tor_note: str = ""
+    wg: Vec<WgProfile> = []
+    wg_ready: bool = false
+    wg_note: str = "Add a WireGuard profile"
+}
+@derive(std.Json)
+priv struct RoutingInfo { new_devices: str = "portal", options: RouteOptions = RouteOptions {} }
 @derive(std.Json)
 priv struct Event { ts: u64, mac: str, ip: str, kind: str, name: str, blocked: bool, rule: str }
 @derive(std.Json)
@@ -43,6 +55,7 @@ priv struct Snapshot {
     feeds: Vec<Feed> = []
     prefs: Preferences = Preferences {}
     traffic: Traffic = Traffic {}
+    routing: RoutingInfo = RoutingInfo {}
 }
 @derive(std.Json)
 priv struct Change { mac: str, value: str }
@@ -56,7 +69,7 @@ priv struct Request { id: u64, method: str, path: str, body: str = "", token: st
 // Per-device edits on the Devices page (alias text and the chosen route before Apply).
 priv struct Draft { mac: str, alias: str, route: str }
 
-priv const JOB_C: str = "Routing arrives with Job C"
+priv const DEMO: str = "Demo data. Changes are not sent."
 priv const BULLET: str = "\u{2022}"
 
 priv struct State {
@@ -88,19 +101,21 @@ priv struct State {
     route_note: str = ""
     tor_note: str = ""
     choice: str = "normal"
+    place: str = ""
     queue: Vec<Request> = []
     sent: Vec<Request> = []
     next_id: u64 = 1
     polling: bool = false
     reduced: bool = false
+    bar: Bar = Bar {}
 }
 
 priv enum Msg {
     Page(str), Token(str), ShowToken, Login, Restart, Refresh,
-    Edit(str), Alias(str, str), Route(str, str), Apply(str), Mode(str, str), Domain(str), Allow, Deny,
+    Edit(str), Alias(str, str), Route(str, str), Apply(str), Mode(str, str), BlockVpn(str, bool), Domain(str), Allow, Deny,
     Kind(str), Result(str), Client(str), Search(str), Pause, Clear, Block(str, str), Unblock(str, str),
     Ssid(str), Password(str), ShowPassword, Wifi, Url(str), AddList, UpdateLists,
-    DefaultRoute(str), SaveRouting, TorCheck, Preview, Choose(str), Connect, Tick
+    DefaultRoute(str), SaveRouting, TorCheck, Preview, Choose(str), Place(str), Connect, Tick
 }
 
 // Masked text fields show bullets. Typing appends, deleting trims, pasting over bullets appends.
@@ -148,7 +163,7 @@ priv fn act(mut s: State, path: str, body: str) {
 
 priv fn profile(d: Snapshot, mac: str) -> Profile {
     for p in d.profiles {
-        if p.mac == mac { return Profile { mac: p.mac.clone(), policy: p.policy.clone(), alias: p.alias.clone() } }
+        if p.mac == mac { return Profile { mac: p.mac.clone(), policy: p.policy.clone(), alias: p.alias.clone(), route: p.route.clone() } }
     }
     Profile { mac: mac.clone() }
 }
@@ -157,7 +172,27 @@ priv fn draft(s: State, mac: str) -> Draft {
     for d in s.drafts {
         if d.mac == mac { return Draft { mac: d.mac.clone(), alias: d.alias.clone(), route: d.route.clone() } }
     }
-    Draft { mac: mac.clone(), alias: profile(s.data, mac).alias, route: "normal" }
+    Draft { mac: mac.clone(), alias: profile(s.data, mac).alias, route: client_route(s.data, mac) }
+}
+
+// The route the engine applies now: the saved choice or the default for new devices.
+priv fn client_route(d: Snapshot, mac: str) -> str {
+    for c in d.clients {
+        if c.mac == mac { return c.route.clone() }
+    }
+    "portal"
+}
+
+// Locations to offer for a search: the picked one, then matches, six at most.
+priv fn places(all: Vec<WgProfile>, search: str, route: str) -> Vec<WgProfile> {
+    let out: Vec<WgProfile> = []
+    let q = std.text.ascii_lower_str(search.trim())
+    for p in all { if route == "wg:${p.name}" { out.push(p.clone()) } }
+    for p in all {
+        if out.len() >= 6 { break }
+        if route != "wg:${p.name}" && (q.is_empty() || std.text.ascii_lower_str(p.name).contains(q)) { out.push(p.clone()) }
+    }
+    out
 }
 
 priv fn set_draft(mut s: State, move d: Draft) {
@@ -209,10 +244,13 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         .Apply(mac) => {
             let d = draft(s, mac)
             act(mut s, "alias", std.json.encode(Change { mac: mac.clone(), value: d.alias.trim() }))
-            if s.demo { s.notice = "Demo data. Changes are not sent. $JOB_C." }
-            else { send(mut s, "POST", "route", std.json.encode(Change { mac: mac.clone(), value: d.route.clone() })) }
+            if !s.demo {
+                send(mut s, "POST", "route", std.json.encode(Change { mac: mac.clone(), value: d.route.clone() }))
+                send(mut s, "GET", "dashboard", "")
+            }
         }
         .Mode(mac, value) => act(mut s, "mode", std.json.encode(Change { mac, value }))
+        .BlockVpn(mac, on) => act(mut s, "block_vpn", std.json.encode(Change { mac, value: if on { "on" } else { "off" } }))
         .Domain(value) => s.domain = value
         .Allow => act(mut s, "allow", std.json.encode(Change { mac: s.mac.clone(), value: s.domain.trim() }))
         .Deny => act(mut s, "deny", std.json.encode(Change { mac: s.mac.clone(), value: s.domain.trim() }))
@@ -253,14 +291,14 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         .UpdateLists => act(mut s, "lists/update", "")
         .DefaultRoute(value) => s.default_route = value
         .SaveRouting => {
-            if s.demo { s.route_note = JOB_C }
+            if s.demo { s.route_note = DEMO }
             else {
                 send(mut s, "POST", "routing/default", std.json.encode(s.default_route))
                 s.route_note = "Saving..."
             }
         }
         .TorCheck => {
-            if s.demo { s.tor_note = JOB_C }
+            if s.demo { s.tor_note = DEMO }
             else {
                 send(mut s, "GET", "route/tor-check", "")
                 s.tor_note = "Checking..."
@@ -268,6 +306,7 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         }
         .Preview => s.page = "Portal"
         .Choose(value) => s.choice = value
+        .Place(value) => s.place = value
         .Connect => {
             if s.demo { s.page = "Done" }
             else {
@@ -277,7 +316,7 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         }
         .Tick => {
             if s.demo { demo_step(mut s.data) }
-            else if s.online && !s.token.is_empty() && s.queue.is_empty() && s.sent.is_empty() { send(mut s, "GET", "dashboard", "") }
+            else { poll_dashboard(mut s) }
         }
     }
     if tick || !s.polling {
@@ -296,6 +335,10 @@ priv fn take(mut s: State) -> Option<Request> {
 }
 
 // status is the HTTP status, 0 when the request did not complete.
+priv fn poll_dashboard(mut s: State) {
+    if s.online && !s.demo && s.queue.is_empty() && s.sent.is_empty() { send(mut s, "GET", "dashboard", "") }
+}
+
 priv fn receive(mut s: State, id: u64, status: u32, body: str) {
     let path = ""
     let i: u64 = 0
@@ -328,11 +371,14 @@ priv fn receive(mut s: State, id: u64, status: u32, body: str) {
                 s.online = false
                 return
             }
+            if s.route_note.is_empty() { s.default_route = data.routing.new_devices.clone() }
             s.data = data
             s.online = true
         }
         "route" | "routing/default" | "route/tor-check" | "portal/choose" => {
-            let note = if status == 501 { JOB_C } else if ok { "Saved" } else { "Request failed" }
+            // The engine explains refusals (Tor not installed, no WireGuard profile) in the body.
+            let said = std.json.decode<str>(body) ?? ""
+            let note = if !said.is_empty() && (path == "route/tor-check" || !ok) { said } else if ok { "Saved" } else { "Request failed" }
             if path == "route/tor-check" { s.tor_note = note }
             else if path == "routing/default" { s.route_note = note }
             else { s.notice = note }
@@ -378,6 +424,6 @@ priv fn boot(mut s: State, query: str) {
             }
         }
     }
-    // A browser that signed in before carries the engine's cookie: try it before asking.
+    // The browser bridge supplies a remembered session for this origin.
     if !s.demo && s.page == "Login" { send(mut s, "GET", "status", "") }
 }

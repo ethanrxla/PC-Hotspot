@@ -122,7 +122,8 @@ priv fn devices_page(s: State, mut v: ui.View<Msg>) {
                 }
                 v.col("routing", ui.Box { w: .Fixed(96.0), gap: 5.0 }) { mut v =>
                     caps(mut v, "l", "ROUTING")
-                    badge(mut v, "b", "Normal", SAFE)
+                    let now = client_route(d, c.mac)
+                    badge(mut v, "b", route_name(now), route_color(now))
                 }
                 v.col("edit", ui.Box { gap: 6.0 }) { mut v =>
                     caps(mut v, "l", "ALIAS")
@@ -130,8 +131,27 @@ priv fn devices_page(s: State, mut v: ui.View<Msg>) {
                     let m = mac.clone()
                     v.field("alias", "e.g. my-phone", dr.alias, ui.FieldSpec { style: fs }, |move x| .Alias(m.clone(), move x))
                     caps(mut v, "r", "ROUTE VIA")
+                    let total = d.routing.options.wg.len()
+                    if total > 6 {
+                        let ps = field_style(mut v, s.glass)
+                        v.field("place", "Search $total VPN locations", s.place, ui.FieldSpec { style: ps }, |move x| .Place(move x))
+                    }
+                    let shown = places(d.routing.options.wg, s.place, dr.route)
+                    for i in 0..(shown.len() + 1) / 2 {
+                        v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            for j in i * 2..std.num.min(i * 2 + 2, shown.len()) {
+                                let peer = shown[j]
+                                let r = "wg:${peer.name}"
+                                if peer.ready || peer.idle {
+                                    button(mut v, r, "VPN ${peer.name}", if dr.route == r { 2 } else { 3 }, .Route(mac.clone(), r.clone()))
+                                } else {
+                                    txt(mut v, r, "${peer.name}  ${peer.note}", 12.0, ui.FACE_MEDIUM, EMBER)
+                                }
+                            }
+                        }
+                    }
                     v.row("route", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        for r in ["portal", "normal", "tor", "vpn"] {
+                        for r in ["portal", "normal", "tor"] {
                             button(mut v, r, route_name(r), if dr.route == r { 2 } else { 3 }, .Route(mac.clone(), r.clone()))
                         }
                         v.space()
@@ -145,6 +165,8 @@ priv fn devices_page(s: State, mut v: ui.View<Msg>) {
                 for mode in ["filtered", "strict", "off"] {
                     button(mut v, mode, mode, if p.policy.mode == mode { 2 } else { 3 }, .Mode(mac.clone(), mode.clone()))
                 }
+                let bv = p.policy.block_vpn
+                button(mut v, "vpn", if bv { "VPN apps blocked" } else { "VPN apps allowed" }, if bv { 2 } else { 3 }, .BlockVpn(mac.clone(), !bv))
                 cell(mut v, "lists", "Allowed: ${if p.policy.allow.is_empty() { "none" } else { std.text.join(p.policy.allow, ", ") }}     Denied: ${if p.policy.deny.is_empty() { "none" } else { std.text.join(p.policy.deny, ", ") }}", 0.0, 12.5, ui.FACE_REGULAR, MUTED)
                 button(mut v, "rules", if s.mac == mac { "Close" } else { "Edit rules" }, 0, .Edit(mac.clone()))
             }
@@ -164,10 +186,10 @@ priv fn devices_page(s: State, mut v: ui.View<Msg>) {
         card_head(mut v, "Routing Modes")
         let names = ["portal", "normal", "tor", "vpn"]
         let text = [
-            "Redirect HTTP to the route chooser so the device can pick Direct, VPN, or Tor.",
+            "Sign-in page first: only Tailscale works until the device picks a route.",
             "Direct NAT through your Ethernet uplink. Full speed, no anonymization.",
-            "All TCP traffic routed through Tor. Arrives with Job C.",
-            "Route through a WireGuard tunnel. Arrives with Job C."
+            if d.routing.options.tor { "All TCP traffic routed through Tor, filtered first." } else { d.routing.options.tor_note.clone() },
+            if d.routing.options.wg_ready { "Route through a WireGuard tunnel, filtered first." } else { d.routing.options.wg_note.clone() }
         ]
         for row in 0..2 {
             v.row_ix(row, ui.Box { gap: 20.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
@@ -240,7 +262,8 @@ priv fn traffic_page(s: State, mut v: ui.View<Msg>) {
                     txt(mut v, "mac", c.mac, 11.5, ui.FACE_MONO, PINK)
                 }
                 cell(mut v, "ip", if c.ip.is_empty() { "\u{2014}" } else { c.ip.clone() }, 150.0, 13.5, ui.FACE_REGULAR, INK)
-                v.col("route", ui.Box { w: .Fixed(100.0) }) { mut v => badge(mut v, "b", "normal", SAFE) }
+                let now = client_route(d, c.mac)
+                v.col("route", ui.Box { w: .Fixed(100.0) }) { mut v => badge(mut v, "b", route_name(now), route_color(now)) }
                 cell(mut v, "rx", "\u{2014}", 120.0, 13.5, ui.FACE_MEDIUM, RX_INK)
                 cell(mut v, "tx", fmt_bytes(t.up), 120.0, 13.5, ui.FACE_MEDIUM, TX_INK)
                 cell(mut v, "sig", "\u{2014} dBm", 80.0, 13.5, ui.FACE_REGULAR, MUTED)
@@ -479,9 +502,9 @@ priv fn routing_page(s: State, mut v: ui.View<Msg>) {
                 let values = ["portal", "vpn", "tor", "normal"]
                 let titles = ["Show captive portal", "Auto-assign VPN", "Auto-assign Tor", "Direct (no routing)"]
                 let descs = [
-                    "Device sees a choice page to pick Normal / VPN / Tor before getting internet.",
-                    "All new devices are immediately routed through WireGuard.",
-                    "All new devices are immediately routed through Tor.",
+                    "Device sees a choice page to pick Direct / VPN / Tor before getting internet.",
+                    if s.data.routing.options.wg_ready { "All new devices are immediately routed through WireGuard." } else { s.data.routing.options.wg_note.clone() },
+                    if s.data.routing.options.tor { "All new devices are immediately routed through Tor." } else { s.data.routing.options.tor_note.clone() },
                     "New devices get plain internet access. No VPN or Tor."
                 ]
                 for i in 0..4 {
@@ -491,7 +514,7 @@ priv fn routing_page(s: State, mut v: ui.View<Msg>) {
                         border_w: 1.0, border: .Some(rgb(if on { BLOOD } else { EDGE }))
                     })
                     v.row_ix(i, ui.Box { gap: 14.0, style: rs, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
-                        v.on_click(.DefaultRoute(values[i].clone()))
+                        if i != 1 || s.data.routing.options.wg_ready { v.on_click(.DefaultRoute(values[i].clone())) }
                         radio(mut v, "radio", on)
                         v.col("text", ui.Box { gap: 3.0 }) { mut v =>
                             txt(mut v, "t", titles[i], 14.0, ui.FACE_SEMIBOLD, INK)
@@ -510,9 +533,9 @@ priv fn routing_page(s: State, mut v: ui.View<Msg>) {
                 card_head(mut v, "Captive Portal")
                 v.col("body", ui.Box { gap: 10.0, pad: ui.Insets.all(20.0) }) { mut v =>
                     lines(mut v, "t", ["When \"Show captive portal\" is active, new devices are", "redirected to a branded choice screen at:"], 13.0, MUTED)
-                    txt(mut v, "url", "http://192.168.137.1:9090/portal", 13.5, ui.FACE_MONO, PINK)
+                    txt(mut v, "url", "http://192.168.137.1/portal", 13.5, ui.FACE_MONO, PINK)
                     divider(mut v, "rule")
-                    lines(mut v, "t2", ["Supports iOS, Android and Windows detection. After choosing,", "the redirect is removed and the device gets internet.", "Serving the portal to hotspot clients arrives with Job C."], 13.0, MUTED)
+                    lines(mut v, "t2", ["Supports iOS, Android, Windows and Firefox detection. The", "choice is saved per device (MAC), so it is asked only once.", "Change it on the Devices page or at the URL above."], 13.0, MUTED)
                 }
             }
             v.col("test", ui.Box { style: cs }) { mut v =>
@@ -522,9 +545,23 @@ priv fn routing_page(s: State, mut v: ui.View<Msg>) {
                     wide_button(mut v, "preview", "\u{2197}   Open Portal Preview", false, .Preview)
                 }
             }
+            v.col("wg", ui.Box { style: cs }) { mut v =>
+                card_head(mut v, "WireGuard Profiles")
+                v.col("body", ui.Box { gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                    let o = s.data.routing.options
+                    if o.wg.is_empty() {
+                        lines(mut v, "t", ["Add a WireGuard profile: drop a .conf file into", "%ProgramData%\\PC-Hotspot\\wg\\ (name = route name)."], 13.0, MUTED)
+                    }
+                    for i in 0..o.wg.len() {
+                        txt(mut v, "p$i", "${o.wg[i].name}  ${o.wg[i].note}  \u{00B7}  ${if o.wg[i].endpoint.is_empty() { "no endpoint" } else { o.wg[i].endpoint.clone() }}", 13.0, ui.FACE_MONO, INK)
+                    }
+                    if !o.wg.is_empty() && !o.wg_ready { txt(mut v, "note", o.wg_note, 13.0, ui.FACE_MEDIUM, EMBER) }
+                }
+            }
             v.col("tor", ui.Box { style: cs }) { mut v =>
                 card_head(mut v, "Tor Status")
                 v.col("body", ui.Box { gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                    txt(mut v, "state", if s.data.routing.options.tor { "Tor client running on 127.0.0.1" } else { s.data.routing.options.tor_note.clone() }, 13.0, ui.FACE_REGULAR, MUTED)
                     wide_button(mut v, "check", "\u{21BB}   Check gateway Tor", false, .TorCheck)
                     if !s.tor_note.is_empty() { txt(mut v, "note", s.tor_note, 13.0, ui.FACE_MEDIUM, EMBER) }
                 }
@@ -548,7 +585,7 @@ priv fn login_page(s: State, mut v: ui.View<Msg>) {
             txt(mut v, "name", "PC-Hotspot", 24.0, ui.FACE_BOLD, INK)
         }
         txt(mut v, "lab", "Lab Network admin", 13.5, ui.FACE_MEDIUM, MUTED)
-        lines(mut v, "hint", ["Enter the local administrator token from", "%ProgramData%\\PC-Hotspot\\admin.token.", "It changes each time the engine starts."], 13.0, MUTED)
+        lines(mut v, "hint", ["Enter the local administrator token from", "%ProgramData%\\PC-Hotspot\\admin.token.", "This browser remembers your sign-in."], 13.0, MUTED)
         v.spacer("g", .Fill, .Fixed(4.0))
         v.row("token", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             let fs = field_style(mut v, s.glass)
@@ -572,7 +609,7 @@ priv fn portal_option(s: State, mut v: ui.View<Msg>, ix: u64, c: Choice) {
         radius: 10.0, border_w: 1.0, border: .Some(rgb(if on { BLOOD } else { EDGE }))
     })
     v.col_ix(ix, ui.Box { gap: 4.0, style: st, pad: ui.Insets.xy(16.0, 13.0) }) { mut v =>
-        v.on_click(.Choose(value.clone()))
+        if value != "vpn" || s.demo || s.data.routing.options.wg_ready { v.on_click(.Choose(value.clone())) }
         v.row("t", ui.Box { gap: 12.0, align: .Center }) { mut v =>
             radio(mut v, "radio", on)
             dot(mut v, "kind", route_color(value))
@@ -594,16 +631,18 @@ priv fn portal_page(s: State, mut v: ui.View<Msg>) {
         v.col("options", ui.Box { gap: 10.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 4.0 } }) { mut v =>
             portal_option(s, mut v, 0, Choice { value: "normal", title: "Direct \u{2014} No VPN", desc: "Connect directly to the internet. Fastest speed." })
             if s.demo { portal_option(s, mut v, 1, Choice { value: "vpn", title: "WireGuard \u{2014} demo-us", desc: "All traffic encrypted through this WireGuard profile." }) }
-            else {
+            else if s.data.routing.options.wg.is_empty() {
                 v.row("vpn", ui.Box { pad: ui.Insets.xy(16.0, 6.0) }) { mut v =>
-                    lines(mut v, "t", ["WireGuard profiles appear here once", "routing arrives with Job C."], 12.5, MUTED)
+                    txt(mut v, "t", "Add a WireGuard profile", 12.5, ui.FACE_REGULAR, MUTED)
                 }
+            } else {
+                portal_option(s, mut v, 1, Choice { value: "vpn", title: "WireGuard \u{2014} ${s.data.routing.options.wg[0].name}", desc: if s.data.routing.options.wg_ready { "All traffic encrypted through this WireGuard profile." } else { s.data.routing.options.wg_note.clone() } })
             }
             portal_option(s, mut v, 2, Choice { value: "tor", title: "Tor \u{2014} Anonymous", desc: "Maximum anonymity. Slower speeds. Exit nodes vary." })
         }
         wide_button(mut v, "connect", "Connect \u{2192}", true, .Connect)
         if !s.notice.is_empty() { txt(mut v, "notice", s.notice, 13.0, ui.FACE_MEDIUM, EMBER) }
-        txt(mut v, "foot", "$ssid \u{00B7} You can change this later from the admin dashboard", 11.5, ui.FACE_REGULAR, MUTED)
+        txt(mut v, "foot", "Preview. Devices see this page at http://192.168.137.1/portal", 11.5, ui.FACE_REGULAR, MUTED)
     }
 }
 

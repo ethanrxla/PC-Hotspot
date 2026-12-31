@@ -26,6 +26,24 @@ test "every ported page renders with demo data and the sidebar navigates" {
     render(mut w, s)
 }
 
+test "scrollbar thumb tracks the page and a drag maps back to the same offset" {
+    let b = Bar { at: 0.0, most: 900.0, x: 1424.0, y: 0.0, h: 900.0 }
+    assert bar_shown(b) && bar_thumb_h(b) == 450.0 && bar_thumb_y(b) == 0.0
+    b.at = 900.0
+    assert bar_thumb_y(b) == 450.0
+    b.at = 450.0
+    b.grab = bar_press(b, 300.0)
+    assert b.grab == 75.0 && bar_offset(b, 300.0) == 450.0
+    assert bar_offset(b, -50.0) == 0.0 && bar_offset(b, 5000.0) == 900.0
+    b.at = 0.0
+    assert bar_press(b, 800.0) == 225.0
+    assert bar_over(b, 1430.0, 10.0) && !bar_over(b, 1400.0, 10.0)
+    b.most = 0.0
+    assert !bar_shown(b) && !bar_over(b, 1430.0, 10.0)
+    let long = Bar { most: 90000.0, h: 900.0 }
+    assert bar_thumb_h(long) == THUMB_MIN
+}
+
 test "query string picks the start page" {
     let s = State {}
     boot(mut s, "?demo&page=traffic")
@@ -50,7 +68,7 @@ test "masked fields keep the secret and show bullets" {
     assert unmask("abc", "xyz", true) == "xyz"
 }
 
-test "login, polling and Job C replies go through the request queue" {
+test "login, polling and routing replies go through the request queue" {
     let s = State {}
     let cmds = on(mut s, .Token("tok"), ui.Cmds.new<Msg>())
     cmds = on(mut s, .Login, move cmds)
@@ -65,8 +83,17 @@ test "login, polling and Job C replies go through the request queue" {
     s.page = "Routing"
     cmds = on(mut s, .TorCheck, move cmds)
     let .Some(tor) = take(mut s) else { assert false; return }
-    receive(mut s, tor.id, 501, "\"Routing arrives with Job C\"")
-    assert s.tor_note == JOB_C
+    receive(mut s, tor.id, 503, "\"Tor is not installed.\"")
+    assert s.tor_note == "Tor is not installed."
+    cmds = on(mut s, .Route("02:00:00:00:00:01", "normal"), move cmds)
+    cmds = on(mut s, .Apply("02:00:00:00:00:01"), move cmds)
+    let .Some(alias) = take(mut s) else { assert false; return }
+    let .Some(_) = take(mut s) else { assert false; return }
+    let .Some(route) = take(mut s) else { assert false; return }
+    assert alias.path == "alias" && route.path == "route" && route.body.contains("\"value\":\"normal\"")
+    receive(mut s, route.id, 409, "\"Add a WireGuard profile\"")
+    assert s.notice == "Add a WireGuard profile"
+    s.queue = []
     cmds = on(mut s, .Refresh, move cmds)
     let .Some(again) = take(mut s) else { assert false; return }
     receive(mut s, again.id, 403, "")
@@ -107,7 +134,7 @@ test "demo mode never queues requests and moves the traffic chart" {
     let cmds = on(mut s, .Tick, ui.Cmds.new<Msg>())
     cmds = on(mut s, .Restart, move cmds)
     cmds = on(mut s, .SaveRouting, move cmds)
-    assert s.queue.is_empty() && s.route_note == JOB_C
+    assert s.queue.is_empty() && s.route_note == DEMO
     assert s.data.traffic.samples[s.data.traffic.samples.len() - 1].ts == before + 2
     let _ = cmds
 }
@@ -149,4 +176,16 @@ test "throughput series, axis and WebGL2 mesh come from Blood" {
     assert fmt_rate(2048.0) == "2.0 KB/s" && fmt_bytes(1536) == "1.5 KB" && fmt_bytes(3865470566) == "3.60 GB"
     for k in 0..5 { assert glsl(k.to_u32()).starts_with("#version 300 es") }
     assert glsl(1).contains("u_time") && glsl(9).is_empty()
+}
+
+test "remembered login refreshes again on tick without typed token" {
+    let s = State {}
+    boot(mut s, "")
+    let .Some(probe) = take(mut s) else { assert false; return }
+    receive(mut s, probe.id, 200, "{}")
+    let .Some(first) = take(mut s) else { assert false; return }
+    receive(mut s, first.id, 200, std.json.encode(demo_data()))
+    let _ = on(mut s, .Tick, ui.Cmds.new<Msg>())
+    let .Some(next) = take(mut s) else { assert false; return }
+    assert next.path == "dashboard" && next.token.is_empty()
 }

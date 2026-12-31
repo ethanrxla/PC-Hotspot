@@ -238,3 +238,7 @@ __marimo__/
 *.obj
 *.pdb
 *.zip
+
+*.conf
+*.key
+*.tar.gz

@@ -145,6 +145,7 @@ priv fn page_head(mut v: ui.View<Msg>, title: str, sub: str) {
 }
 
 priv fn route_color(route: str) -> u32 {
+    if route.starts_with("wg:") { return PINK }
     match route {
         "portal" => GOLD
         "tor" => PLUM
@@ -154,6 +155,7 @@ priv fn route_color(route: str) -> u32 {
 }
 
 priv fn route_name(route: str) -> str {
+    if route.starts_with("wg:") { return route[3..].clone() }
     match route {
         "portal" => "Portal"
         "tor" => "Tor"
@@ -208,6 +210,19 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn scrollbar(s: State, mut v: ui.View<Msg>) {
+    let bar = s.bar
+    let track = v.style(ui.Style { bg: .Some(tone(s.glass, SIDE, 0.55)) })
+    v.col("bar", ui.Box { w: .Fixed(BAR_W), h: .Fill, align: .Center, style: track }) { mut v =>
+        if bar_shown(bar) {
+            let color = if bar.held || bar.hot { BLOOD } else { BTN_ON }
+            let thumb = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(color, 1.0)), radius: 4.0 })
+            v.rect("gap", ui.Box { w: .Fixed(8.0), h: .Fixed(bar_thumb_y(bar)) })
+            v.rect("thumb", ui.Box { style: thumb, w: .Fixed(8.0), h: .Fixed(bar_thumb_h(bar)) })
+        }
+    }
+}
+
 priv fn draw(s: State, mut v: ui.View<Msg>) {
     let bg = v.style(ui.Style { bg: .Some(tone(s.glass, VOID, 0.0)) })
     if s.page == "Login" || s.page == "Portal" || s.page == "Done" {
@@ -240,5 +255,6 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 _ => overview_page(s, mut v)
             }
         }
+        scrollbar(s, mut v)
     }
 }

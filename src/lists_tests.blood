@@ -68,7 +68,7 @@ test "adblock list requires a complete published count and valid conversions" {
 
 test "feed catalog uses unique HTTPS sources and positive acceptance floors" {
     let all = feeds()
-    assert all.len() == 12
+    assert all.len() == 14
     for f in all { assert f.name != "x4b-datacenter" }
     for i in 0..all.len() {
         assert all[i].url.starts_with("https://")
@@ -78,4 +78,22 @@ test "feed catalog uses unique HTTPS sources and positive acceptance floors" {
             assert all[i].url != all[j].url
         }
     }
+}
+
+test "Bon-Appetit resolves only its own block file and checks all bytes and lines" {
+    let prefix = "https://raw.githubusercontent.com/Bon-Appetit/porn-domains/"
+    let rev = "0123456789abcdef0123456789abcdef01234567"
+    let file = "block.aabbccdd00.112233.txt"
+    let data = "one.test\ntwo.test"
+    let meta = "{\"blocklist\":{\"name\":\"$file\",\"raw_url\":\"$prefix$rev/$file\",\"lines\":2,\"size\":17,\"updated\":\"today\"},\"allowlist\":{}}"
+    let .Some(f) = block_file(meta, 2) else { assert false; return }
+    assert block_file(meta, 3).is_none()
+    assert block_file("{}", 2).is_none()
+    assert verified_block_data(f, data) == .Some("one.test\ntwo.test\n")
+    assert verified_block_data(f, "one.test").is_none()
+    assert verified_block_data(f, "one.test-two.test").is_none()
+    let wrong = BlockManifest { blocklist: BlockFile { name: file.clone(), raw_url: "https://example.test/$rev/$file", lines: 2, size: 17 } }
+    assert block_file(std.json.encode(wrong), 2).is_none()
+    wrong.blocklist.raw_url = "$prefix$rev/allow.txt"
+    assert block_file(std.json.encode(wrong), 2).is_none()
 }

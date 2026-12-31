@@ -1,7 +1,7 @@
 namespace hotspot
 
 @derive(std.Json)
-priv struct Client { mac: str, ip: str, hostname: str, vendor: str, ipv6: Vec<str> = [] }
+priv struct Client { mac: str, ip: str, hostname: str, vendor: str, route: str = "portal", ipv6: Vec<str> = [] }
 
 @derive(std.Json)
 priv struct Status {
@@ -20,7 +20,7 @@ priv struct Status {
 }
 
 @derive(std.Json)
-priv struct Profile { mac: str, policy: DevicePolicy, alias: str = "" }
+priv struct Profile { mac: str, policy: DevicePolicy, alias: str = "", route: str = "" }
 
 @derive(std.Json)
 priv struct Change { mac: str, value: str }
@@ -42,6 +42,7 @@ priv struct Counters {
     dns: u64 = 0
     sni: u64 = 0
     forwarded: u64 = 0
+    log_errors: u64 = 0
     external_dns: u64 = 0
     day: u64 = 0
 }
@@ -70,7 +71,10 @@ priv fn apply_change(mut profiles: Vec<Profile>, command: str, input: Change) ->
     let mac = mac_text(input.mac)
     if mac.is_empty() { return false }
     if command == "alias" && !valid_alias(input.value) { return false }
-    let value = if command == "alias" { input.value.trim() } else if command == "mode" {
+    let value = if command == "block_vpn" {
+        if input.value != "on" && input.value != "off" { return false }
+        input.value.clone()
+    } else if command == "alias" { input.value.trim() } else if command == "mode" {
         if input.value != "filtered" && input.value != "strict" && input.value != "off" { return false }
         input.value.clone()
     } else {
@@ -90,6 +94,7 @@ priv fn apply_change(mut profiles: Vec<Profile>, command: str, input: Change) ->
     }
     let policy = profiles[i].policy.clone()
     match command {
+        "block_vpn" => policy.block_vpn = value == "on"
         "mode" => policy.mode = value
         "allow" => {
             if !policy.allow.contains(value) { policy.allow.push(move value) }
@@ -129,9 +134,29 @@ priv fn store_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails 
 }
 
 priv fn append_event(root: str, event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open("$root/requests-${event.ts / 86400}.jsonl", .Append)?
+    let path = "$root/requests-${event.ts / 86400}.jsonl"
+    let line = "${std.json.encode(event)}\n"
+    if line.len() > 8192 { return }
+    // Single capture writer. Replace a full daily segment atomically.
+    if std.sys.Fs.exists(path)? && std.sys.Fs.lstat(path)?.len > 8388608 - line.len() {
+        std.sys.Fs.write_atomic(path, line)?
+        return
+    }
+    let fd = std.sys.Fs.open(path, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, "${std.json.encode(event)}\n")?
+    std.sys.Fs.write_all(fd, line)?
+}
+
+priv fn recent_text(path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) ?? return ""
+    let size = std.num.min(stat.len, 131072)
+    if size == 0 { return "" }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return ""
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, stat.len - size, size) ?? return ""
+    let start = if size < stat.len { std.bytes.find_byte(bytes, 0, size, 10) + 1 } else { 0 }
+    if start >= size { return "" }
+    std.text.from_utf8_slice(bytes[start..]) ?? ""
 }
 
 priv fn rotate(root: str, day: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -150,7 +175,7 @@ priv fn tail(root: str) -> Vec<Event> needs { std.sys.Fs, std.sys.Clock } {
     let out: Vec<Event> = []
     for ago in 0..preferences(root).days {
         if ago > day { break }
-        let text = std.sys.Fs.read_text("$root/requests-${day - ago}.jsonl") ?? continue
+        let text = recent_text("$root/requests-${day - ago}.jsonl")
         let end = text.len()
         while end > 0 {
             let start = end - 1
@@ -163,14 +188,6 @@ priv fn tail(root: str) -> Vec<Event> needs { std.sys.Fs, std.sys.Clock } {
         }
     }
     out
-}
-
-// Tor, WireGuard and captive-portal routing are Job C (blood/routing). Their routes exist so the
-// dashboard controls are wired, and answer 501 until that engine work lands.
-priv const JOB_C: str = "Routing arrives with Job C"
-
-priv fn job_c_status(route: u32) -> u16 {
-    match route { 17 | 18 | 19 | 30 | 31 => 501, _ => 404 }
 }
 
 @derive(std.Json)
@@ -187,21 +204,9 @@ priv fn profiles_at(root: str) -> Option<Vec<Profile>> needs { std.sys.Fs } {
 
 priv struct AdminHeaders { host: str, origin: str = "", auth: str = "", cookie: str = "" }
 
-// The browser keeps the token as an HttpOnly, SameSite=Strict cookie after one sign-in, so
-// the dashboard opens signed in. Page scripts cannot read it and other sites cannot send it.
-priv const COOKIE: str = "pch_admin"
-
-priv fn cookie_token(header: str) -> str {
-    for part in header.split(";") {
-        let item = part.trim()
-        if item.starts_with("$COOKIE=") { return item[COOKIE.len() + 1..].clone() }
-    }
-    ""
-}
-
 priv fn authorized(headers: AdminHeaders, token: str) -> bool {
     headers.host == "127.0.0.1:9090" && (headers.origin.is_empty() || headers.origin == "http://127.0.0.1:9090") &&
-        !token.is_empty() && (headers.auth == "Bearer $token" || cookie_token(headers.cookie) == token)
+        !token.is_empty() && headers.auth == "Bearer $token"
 }
 
 priv layer Control(root: str, token: str, win: str): http.App needs { Protection, std.sys.Process, std.sys.Fs, std.sys.Clock } {
@@ -214,6 +219,7 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
         b.add(.Post, "/api/alias", 14)?
         b.add(.Post, "/api/ap/restart", 15)?
         b.add(.Get, "/api/traffic", 16)?
+        b.add(.Post, "/api/block_vpn", 32)?
         b.add(.Post, "/api/route", 17)?
         b.add(.Get, "/api/routing/default", 18)?
         b.add(.Post, "/api/routing/default", 19)?
@@ -242,12 +248,13 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
         if req.match_status == 200 && req.route_id >= 20 && req.route_id <= 28 && (req.header("host") ?? "") == "127.0.0.1:9090" {
             return asset(req.route_id)
         }
-        if !authorized(AdminHeaders {
+        let session = (std.sys.Fs.read_text("$root/browser.token") ?? "").trim()
+        let headers = AdminHeaders {
             host: req.header("host") ?? "",
             origin: req.header("origin") ?? "",
-            auth: req.header("authorization") ?? "",
-            cookie: req.header("cookie") ?? ""
-        }, token) {
+            auth: req.header("authorization") ?? ""
+        }
+        if !authorized(headers, token) && !(session.len() == 64 && authorized(headers, session)) {
             return http.Response.json(403, "local admin token required")
         }
         if http.unmatched_response(req) is .Some(r) { return r }
@@ -259,15 +266,17 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
                 http.Response.json(202, "queued")
             }
             16 => http.Response.json(200, read_json("$root/traffic.json", Traffic {})).with_header("Cache-Control", "no-store")
-            17 | 18 | 19 | 30 | 31 => http.Response.json(job_c_status(req.route_id), JOB_C)
+            17 | 18 | 19 | 30 => routing_request(mut req, root, win)
+            31 => http.Response.json(403, "Choose on the hotspot gateway")
             1 => http.Response.json(200, Overview {
                 status: read_json("$root/status.json", Status {}),
                 counters: read_json("$root/counters.json", Counters {})
-            }).with_header("Set-Cookie", "$COOKIE=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")
-            2 => http.Response.json(200, Devices {
-                clients: read_json<Vec<Client>>("$root/devices.json", []),
-                profiles: profiles_at(root) ?? []
-            })
+            }).with_header("Cache-Control", "no-store").with_header("X-Dashboard-Session", session)
+            2 => {
+                let profiles = profiles_at(root) ?? []
+                let clients = routed_clients(root, profiles, routing_settings(root).new_devices, route_options(root))
+                http.Response.json(200, Devices { clients, profiles })
+            }
             3 => http.Response.json(200, tail(root))
             4 => {
                 let lists = std.sys.Fs.read_text("$root/lists.json") ?? "[]"
@@ -278,8 +287,10 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
                 http.Response.json(202, "queued")
             }
             _ => {
-                let command = match req.route_id { 6 => "mode", 7 => "allow", 14 => "alias", _ => "deny" }
+                let command = match req.route_id { 6 => "mode", 7 => "allow", 14 => "alias", 32 => "block_vpn", _ => "deny" }
                 let input = req.json<Change>() ?? return http.Response.json(400, "expected mac and value")
+                let guard = std.sys.Fs.lock_path_within("$root/profiles.json", std.time.millis(250)) ?? return http.Response.json(503, "profiles busy")
+                defer std.sys.Fs.Lock.release(move guard)
                 let .Some(profiles) = profiles_at(root) else { return http.Response.json(500, "cannot read profiles") }
                 if !apply_change(mut profiles, command, input) { return http.Response.json(400, "invalid policy") }
                 store_json("$root/profiles.json", profiles) ?? return http.Response.json(500, "cannot save profiles")

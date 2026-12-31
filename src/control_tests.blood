@@ -31,9 +31,9 @@ test "control rejects DNS rebinding, foreign origins and missing tokens" {
     assert !authorized(headers, "test")
 }
 
-test "a remembered sign-in cookie authorizes only the current token" {
+test "legacy cookies confer no admin authority" {
     let headers = AdminHeaders { host: "127.0.0.1:9090", cookie: "theme=dark; pch_admin=test" }
-    assert authorized(headers, "test")
+    assert !authorized(headers, "test")
     assert !authorized(headers, "other")
     headers.cookie = "pch_admin="
     assert !authorized(headers, "")
@@ -76,7 +76,7 @@ test "traffic samples throughput and tracks connected devices" {
     assert t.samples.len() == SAMPLES
 }
 
-test "dashboard snapshot carries AP details and traffic, routing waits for Job C" {
+test "dashboard snapshot carries AP details and traffic" {
     let legacy = std.json.decode<Status>("{\"hotspot\":true,\"ssid\":\"Demo\",\"clients\":1}")?
     assert legacy.band.is_empty() && legacy.rx == 0
     let raw = std.json.encode(Dashboard {
@@ -85,5 +85,50 @@ test "dashboard snapshot carries AP details and traffic, routing waits for Job C
         traffic: Traffic { since: 1, samples: [Sample { ts: 1, rx: 7, tx: 3 }] }
     })
     assert raw.contains("\"band\":\"2.4 GHz\"") && raw.contains("\"samples\":[{\"ts\":1,\"rx\":7,\"tx\":3}]")
-    assert job_c_status(17) == 501 && job_c_status(30) == 501 && job_c_status(5) == 404
+}
+
+test "portal save refuses unreadable profiles instead of restoring stale state" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let e = Engine {}
+        std.sys.Fs.write_atomic("profiles.json", "broken")?
+        assert !save_choice(".", mut e, "02:00:00:00:00:01", "normal")
+        assert std.sys.Fs.read_text("profiles.json")? == "broken"
+    }
+}
+
+test "bounded log tail skips partial lines and write failures preserve filtering" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = "xxxxxxxx"
+        for _ in 0..15 { data = "$data$data" }
+        std.sys.Fs.write_atomic("large", "$data\nrecent\n")?
+        assert recent_text("large") == "recent\n"
+        let stats = Counters {}
+        std.sys.Fs.write_atomic("file", "no directory")?
+        record("file", mut stats, "a", rt_packet("192.0.2.1", 53, 17), "dns", "example.test", Decision { blocked: true, rule: "test" })
+        assert stats.blocked == 1 && stats.log_errors == 1
+    }
+}
+
+test "portal save preserves a newer dashboard policy on a different device" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let e = Engine {}
+        let other = "02:00:00:00:00:02"
+        let profiles: Vec<Profile> = []
+        assert apply_change(mut profiles, "mode", Change { mac: other.clone(), value: "strict" })
+        store_json("profiles.json", profiles)?
+        assert save_choice(".", mut e, "02:00:00:00:00:01", "normal")
+        let back = profiles_at(".") ?? []
+        assert back.len() == 2 && profile_for(back, other).mode == "strict"
+    }
+}
+
+test "full daily log starts a bounded segment with the latest event" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = "xxxxxxxx"
+        for _ in 0..20 { data = "$data$data" }
+        std.sys.Fs.write_atomic("requests-0.jsonl", data)?
+        append_event(".", Event { ts: 1, mac: "", ip: "", kind: "dns", name: "example.test", blocked: false, rule: "" })?
+        let text = std.sys.Fs.read_text("requests-0.jsonl")?
+        assert text.len() < 8192 && text.contains("example.test")
+    }
 }

@@ -1,12 +1,61 @@
 namespace hotspot
 
 priv struct Engine {
-    cache: Resolver = Resolver {}
+    tickets: Vec<Ticket> = []
+    tor: Tor = Tor {}
+    alternate: bool = false
+    wg: Vec<WgTunnel> = []
     streams: Vec<Stream> = []
     counters: Counters = Counters {}
     clients: Vec<Client> = []
+    leases: Vec<Lease> = []
+    quic_errors: u64 = 0
+    guard_error: u32 = 0
     profiles: Vec<Profile> = []
     traffic: Traffic = Traffic {}
+    // Routing, refreshed every second from routing.json, the supervised Tor child and wg/.
+    new_devices: str = "portal"
+    options: RouteOptions = RouteOptions {}
+    ssid: str = ""
+}
+
+// An address Windows just handed out. Its device list takes a second or two to
+// catch up, and until then a returning device would look new and get the sign-in page.
+priv struct Lease { mac: str, ip: str, at: u64 }
+
+priv fn learn_lease(mut e: Engine, lease: Lease) {
+    e.leases.retain(|l| l.mac != lease.mac && l.ip != lease.ip)
+    e.leases.push(lease.clone())
+    // A renewal must not throw away Windows' IPv6 addresses or device details.
+    e.clients.retain(|c| c.mac == lease.mac || c.ip != lease.ip)
+    for c in mut e.clients {
+        if c.mac == lease.mac {
+            c.ip = lease.ip.clone()
+            return
+        }
+    }
+    e.clients.push(Client { mac: lease.mac.clone(), ip: lease.ip.clone(), hostname: "", vendor: "" })
+}
+
+// During association WinRT can report the MAC before it has an IPv4 address.
+// Use the short DHCP bridge for that gap only, never over a conflicting owner.
+priv fn with_leases(listed: Vec<Client>, mut leases: Vec<Lease>, now: u64) -> Vec<Client> {
+    leases.retain(|l| now >= l.at && now - l.at < 15)
+    let out = listed.clone()
+    for l in leases {
+        let taken = false
+        for c in out { if c.ip == l.ip { taken = true } }
+        if taken { continue }
+        let known = false
+        for c in mut out {
+            if c.mac == l.mac {
+                known = true
+                if c.ip.is_empty() { c.ip = l.ip.clone() }
+            }
+        }
+        if !known { out.push(Client { mac: l.mac.clone(), ip: l.ip.clone(), hostname: "", vendor: "" }) }
+    }
+    out
 }
 
 priv fn identity(clients: Vec<Client>, ip: str) -> str {
@@ -14,14 +63,15 @@ priv fn identity(clients: Vec<Client>, ip: str) -> str {
     for c in clients {
         if c.ip == ip || c.ipv6.contains(ip) {
             if !mac.is_empty() { return "" }
-            mac = c.mac.clone()
+            mac = mac_text(c.mac)
+            if mac.is_empty() { return "" }
         }
     }
     mac
 }
 
 priv fn record(root: str, mut stats: Counters, mac: str, p: Packet, kind: str, name: str, d: Decision)
-    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Clock, std.sys.Fs } {
     if d.blocked { stats.blocked += 1 }
     if kind == "dns" {
         stats.dns += 1
@@ -31,31 +81,87 @@ priv fn record(root: str, mut stats: Counters, mac: str, p: Packet, kind: str, n
     append_event(root, Event {
         ts: seconds(), mac: mac.clone(), ip: p.key.src.clone(), kind: kind.clone(),
         name: name.clone(), blocked: d.blocked, rule: d.rule.clone()
-    })?
+    }) ?? { stats.log_errors += 1 }
 }
 
 priv fn answer_dns(root: str, mut e: Engine, rules: Rules, device: DevicePolicy, mac: str,
-    p: Packet, wire: [u8], query: [u8], ack: u32) -> bool
-    needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    p: Packet, wire: [u8], query: [u8], ack: u32, index: u32, jobs: std.sync.Channel<DnsJob>) -> bool
+    needs { Divert, std.sys.Clock, std.sys.Fs } {
     let .Some(q) = dns_parse(query) else { return reject(wire, p) }
     let d = decide(rules, device, q.name)
     if !d.blocked && (q.kind == 64 || q.kind == 65) { d.rule = "strip-https-svcb" }
-    record(root, mut e.counters, mac, p, "dns", q.name, d)?
-    let answer = if d.blocked { dns_block(q, d.rule == "canary") } else { resolve(mut e.cache, q, d.target) }
+    record(root, mut e.counters, mac, p, "dns", q.name, d)
+    let route = wg_device_route(e, mac, p)
+    let tunnel = route.starts_with("wg:")
+    let typed = q.kind == 64 || q.kind == 65
+    if tunnel && !d.blocked && !typed {
+        wg_dns(mut e.wg, route, mac, p, wire, q, d.target, ack, seconds())
+        return true
+    }
+    if !d.blocked && !tunnel {
+        let header: Vec<u8> = []
+        header.push_bytes(wire[..p.offset])
+        let job = DnsJob { q: q.clone(), target: d.target.clone(), mac: mac.clone(), header, p: p.clone(), ack, index,
+            alternate: e.alternate, queued: std.sys.Clock.now() }
+        if jobs.try_send(move job).is_ok() { return true }
+    }
+    let answer = if d.blocked { dns_block(q, d.rule == "canary") } else if typed { dns_empty(q) } else { dns_fail(q) }
     if p.proto == 17 {
         if answer.len() > q.udp_size.to_u64() { answer = dns_truncated(q) }
         return inject_reply(reply(wire, p, 0, 0, 0, answer))
     }
-    // One DNS transaction per connection. Segment the reply below both MTUs.
-    let framed = dns_frame(answer)
+    // One DNS transaction per connection.
+    send_and_close(wire, p, ack, dns_frame(answer))
+}
+
+// Segment a whole reply below both MTUs and close with FIN on the last segment.
+priv fn send_and_close(wire: [u8], p: Packet, ack: u32, data: [u8]) -> bool needs { Divert } {
     let at: u64 = 0
-    while at < framed.len() {
-        let end = std.num.min(at + 1200, framed.len())
-        let flags: u8 = if end == framed.len() { 25 } else { 16 }
-        if !inject_reply(reply(wire, p, flags, advance(p.ack, at), ack, framed[at..end])) { return false }
+    while at < data.len() {
+        let end = std.num.min(at + 1200, data.len())
+        let flags: u8 = if end == data.len() { 25 } else { 16 }
+        if !inject_reply(reply(wire, p, flags, advance(p.ack, at), ack, data[at..end])) { return false }
         at = end
     }
     true
+}
+
+// Milliseconds for each sign-in connection and request, on the engine's own console only.
+priv fn portal_category(request: [u8]) -> str {
+    let line = std.text.from_utf8_slice(request[..std.bytes.find_byte(request, 0, request.len(), 13)]) ?? return "other"
+    let parts = line.split(" ")
+    if parts.len() != 3 { return "other" }
+    let method = match parts[0] { "GET" => "GET", "POST" => "POST", "HEAD" => "HEAD", _ => "other" }
+    let target = parts[1]
+    let path = target[..std.bytes.find_byte(target, 0, target.len(), '?')].clone()
+    let kind = match path { "/" | "/portal" => "page", "/portal/choose" => "choice", _ => "probe" }
+    "$method $kind"
+}
+
+priv fn portal_time(what: str) needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("portal ${std.sys.Clock.now() / 1_000_000} $what")
+}
+
+// The sign-in page. A choice is saved for the MAC that sent these packets only.
+priv fn answer_portal(root: str, mut e: Engine, mac: str, route: str, p: Packet, wire: [u8], request: [u8], ack: u32) -> bool
+    needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let now = seconds()
+    let nonce = ticket_for(e.tickets, mac, p.key.src, now)
+    if nonce.is_empty() && !mac.is_empty() && e.tickets.len() < 256 {
+        nonce = std.enc.hex_str(std.sys.Random.bytes(24) ?? return false)
+        e.tickets.push(Ticket { mac: mac.clone(), ip: p.key.src.clone(), value: nonce.clone(), until: now + 180 })
+    }
+    let view = PortalView { nonce: nonce.clone(), mac: mac.clone(), ssid: e.ssid.clone(), route: route.clone(), options: e.options.clone() }
+    let out = portal_http(request, view)
+    portal_time(portal_category(request))
+    if !out.choice.is_empty() {
+        if !consume_ticket(mut e.tickets, nonce) { return reject(wire, p) }
+        if !save_choice(root, mut e, mac, out.choice) {
+            return send_and_close(wire, p, ack, http_response("503 Service Unavailable", "", page_wait()))
+        }
+        record(root, mut e.counters, mac, p, "portal", out.choice, Decision { rule: "route" })
+    }
+    send_and_close(wire, p, ack, out.response)
 }
 
 priv fn inject_reply(move bytes: Vec<u8>) -> bool needs { Divert } {
@@ -67,43 +173,81 @@ priv fn reject(wire: [u8], p: Packet) -> bool needs { Divert } {
     inject_reply(reset(wire, p))
 }
 
-priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: u32, index: u32) -> bool
-    needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: u32, index: u32, jobs: std.sync.Channel<DnsJob>) -> bool
+    needs { Divert, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let .Some(p) = packet(wire) else { return true }
+    if p.proto == 17 && p.key.sport == 67 && p.key.src == GATEWAY_IP {
+        if dhcp_lease(wire, p, seconds()) is .Some(lease) {
+            learn_lease(mut e, lease)
+            wg_guard(mut e, lists)
+        }
+        let fixed = dhcp_dns(wire, p)
+        if fixed.is_empty() { return Divert.send(mut wire, 0) != 0 }
+        std.sys.Stdio.eprintln("dhcp added the missing DNS server")
+        return Divert.send(mut fixed, 2) != 0
+    }
+    let pong = echo_reply(wire, p)
+    if !pong.is_empty() { return inject_reply(move pong) }
     if layer == 1 { e.counters.forwarded += 1 }
     let mac = identity(e.clients, p.key.src)
     count_upload(mut e.traffic, mac, wire.len())
     let device = profile_for(e.profiles, mac)
-    match classify(p, device, lists.rules, lists.doh) {
-        .Pass => return Divert.send(mut wire, 0) != 0
+    let route = wg_device_route(e, mac, p)
+    let tunnel = wg_steer(route, p, lists)
+    let portal = false
+    match route_classify(p, device, route, lists) {
+        .Pass => return wg_forward(mut e.wg, route, tunnel, mac, mut wire, seconds())
         .Stop(rule) => {
-            record(root, mut e.counters, mac, p, "transport", p.key.dst, Decision { rule, blocked: true })?
+            // A device on the sign-in page retries constantly: don't flood the request log.
+            if rule != "portal" { record(root, mut e.counters, mac, p, "transport", p.key.dst, Decision { rule: rule.clone(), blocked: true }) }
+            // The HTTPS inspection path requires TCP. Signal locally so clients
+            // can try it without waiting through repeated QUIC timeouts.
+            if rule == "quic" && !mac.is_empty() && e.quic_errors < 8 {
+                let msg = quic_unreachable(wire, p)
+                if !msg.is_empty() {
+                    e.quic_errors += 1
+                    let _ = inject_reply(move msg)
+                    return true
+                }
+            }
             return reject(wire, p)
         }
         .Dns => {
-            if p.proto == 17 { return answer_dns(root, mut e, lists.rules, device, mac, p, wire, wire[p.offset..], 0)? }
+            if p.proto == 17 { return answer_dns(root, mut e, lists.rules, device, mac, p, wire, wire[p.offset..], 0, index, jobs) }
         }
+        .Tor => {
+            if !e.options.tor || mac.is_empty() { return reject(wire, p) }
+            return tor_input(root, mut e, lists.rules, device, mac, p, wire, index, layer)
+        }
+        .Portal => portal = true
         .Tls => ()
     }
     let now = seconds()
-    let dns = p.key.port == 53
+    // DNS over TCP and the sign-in page terminate in the engine.
+    let dns = p.key.port == 53 || portal
     let pos = find_stream(e.streams, p.key, layer, index, mac)
     if p.flags & 4 != 0 {
         if pos < e.streams.len() { let _ = e.streams.swap_remove(pos) ?? return false }
-        return dns || Divert.send(mut wire, 0) != 0
+        return dns || wg_forward(mut e.wg, route, tunnel, mac, mut wire, seconds())
     }
     let syn = p.flags & 2 != 0
     if !syn && pos == e.streams.len() {
-        if dns && wire.len() == p.offset { return true }
+        if dns && wire.len() == p.offset {
+            // The answer already closed our side. Acknowledge the device's close,
+            // or it keeps repeating it.
+            if p.flags & 1 != 0 { return inject_reply(reply(wire, p, 16, p.ack, advance(p.seq, 1), [])) }
+            return true
+        }
         return reject(wire, p)
     }
     let s = if pos < e.streams.len() {
         e.streams.swap_remove(pos) ?? return false
     } else {
-        if e.streams.len() >= 2048 { return reject(wire, p) }
-        Stream { key: p.key.clone(), mac: mac.clone(), index, layer, seen: now, next: advance(p.seq, 1) }
+        if !stream_room(e.streams, mac) { return reject(wire, p) }
+        Stream { key: p.key.clone(), mac: mac.clone(), index, layer, seen: now, next: advance(p.seq, 1), portal }
     }
     if syn {
+        if portal { portal_time("open") }
         s.allowed = false
         s.data.clear()
         s.held.clear()
@@ -112,27 +256,40 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
     }
     s.seen = now
     match stream_step(mut s, p, wire) {
-        .Pass => { if Divert.send(mut wire, 0) == 0 { return false } }
+        .Pass => { if !wg_forward(mut e.wg, route, tunnel, mac, mut wire, now) { return false } }
         .Hold => ()
         .Reject => {
-            if !dns { record(root, mut e.counters, mac, p, "sni", "", Decision { blocked: true, rule: "invalid-hello" })? }
+            if !dns { record(root, mut e.counters, mac, p, "sni", "", Decision { blocked: true, rule: "invalid-hello" }) }
             return reject(wire, p)
         }
         .Answer(bytes) => { if !inject_reply(move bytes) { return false } }
-        .Query(bytes) => return answer_dns(root, mut e, lists.rules, device, mac, p, wire, bytes, s.next)?
+        .Query(bytes) => {
+            if s.portal { return answer_portal(root, mut e, mac, route, p, wire, bytes, s.next) }
+            return answer_dns(root, mut e, lists.rules, device, mac, p, wire, bytes, s.next, index, jobs)
+        }
         .Release(hello) => {
             let d = hello_policy(lists.rules, device, hello)
-            record(root, mut e.counters, mac, p, "sni", hello.name, d)?
+            record(root, mut e.counters, mac, p, "sni", hello.name, d)
             if d.blocked { return reject(wire, p) }
             for part in mut s.held {
-                if Divert.send(mut part, 0) == 0 { return false }
+                if !wg_forward(mut e.wg, route, tunnel, mac, mut part, now) { return false }
             }
-            if Divert.send(mut wire, 0) == 0 { return false }
+            if !wg_forward(mut e.wg, route, tunnel, mac, mut wire, now) { return false }
             s.data = []
             s.held = []
             s.allowed = true
         }
     }
     if p.flags & 1 == 0 { e.streams.push(move s) }
+    true
+}
+
+priv fn save_choice(root: str, mut e: Engine, mac: str, choice: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let guard = std.sys.Fs.lock_path_within("$root/profiles.json", std.time.millis(250)) ?? return false
+    defer std.sys.Fs.Lock.release(move guard)
+    let profiles = profiles_at(root) ?? return false
+    if !set_route(mut profiles, mac, choice) { return false }
+    store_json("$root/profiles.json", profiles) ?? return false
+    e.profiles = profiles
     true
 }

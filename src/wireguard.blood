@@ -1,0 +1,335 @@
+namespace hotspot
+
+// Only the capture loop owns peer handles and NAT state. The API reads a
+// short-lived, key-free snapshot and never creates peers.
+@derive(std.Json)
+priv struct WgStatus { at: u64 = 0, peers: Vec<WgProfile> = [] }
+
+priv struct WgQuery { wire: Vec<u8>, q: DnsQuery, target: str, ack: u32 }
+priv struct WgFlow {
+    key: FlowKey
+    mac: str
+    proto: u8
+    client: u32
+    port: u16
+    seen: u64
+    query: Option<WgQuery> = .None
+}
+
+priv struct WgTunnel {
+    name: str
+    handle: u64 = 0
+    ready: bool = false
+    ip: u32 = 0
+    dns: u32 = 0
+    mtu: u16 = 1420
+    next: u16 = 16384
+    flows: Vec<WgFlow> = []
+}
+
+// Only positively identified clients may inherit a network default.
+priv fn wg_device_route(e: Engine, mac: str, _p: Packet) -> str {
+    if mac.is_empty() { return "unresolved" }
+    let saved = saved_route(e.profiles, mac)
+    if saved.is_empty() && e.new_devices == "vpn" && e.options.wg.is_empty() { return "wg:" }
+    effective_route(saved, e.new_devices, e.options)
+}
+
+priv fn wg_dhcp(p: Packet) -> bool {
+    p.proto == 17 && p.key.sport == 68 && p.key.port == 67 && (p.key.dst == GATEWAY_IP || p.key.dst == "255.255.255.255")
+}
+
+// Tailscale's own servers are reached directly. Its peer traffic uses the
+// tunnel, because the leak guard blocks everything else a tunnelled device
+// sends through the uplink.
+priv fn wg_steer(route: str, p: Packet, lists: Lists) -> bool {
+    route.starts_with("wg:") && !ts_service(p, lists) && !wg_dhcp(p)
+}
+
+// Four bytes, or none when the text is not an IPv4 address.
+priv fn ip4_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for _ in 0..4 {
+        if at >= text.len() { return [] }
+        let end = std.bytes.find_byte(text, at, text.len(), '.')
+        let n = std.num.parse_u64(text[at..end]) ?? return []
+        if n > 255 { return [] }
+        out.push(n.to_u8())
+        at = end + 1
+    }
+    if at != text.len() + 1 { return [] }
+    out
+}
+
+// Stop Windows from sending a second copy of tunnelled devices' packets.
+priv fn wg_guard(mut e: Engine, lists: Lists) needs { Divert, std.sys.Stdio } {
+    let clients: Vec<u8> = []
+    for c in e.clients {
+        if effective_route(saved_route(e.profiles, c.mac), e.new_devices, e.options).starts_with("wg:") {
+            clients.push_bytes(ip4_bytes(c.ip))
+        }
+    }
+    let code = Divert.guard(clients, lists.derp4)
+    if code != e.guard_error {
+        std.sys.Stdio.eprintln(if code == 0 { "tunnel leak guard active" } else { "tunnel leak guard failed ($code)" })
+    }
+    e.guard_error = code
+}
+
+priv fn wg_reason(route: str, options: RouteOptions) -> str {
+    for p in options.wg {
+        if route == "wg:${p.name}" { return p.note.clone() }
+    }
+    "WireGuard profile unavailable"
+}
+
+priv fn wg_options(root: str, mut options: RouteOptions) needs { std.sys.Fs, std.sys.Clock } {
+    let status = read_json("$root/wg-status.json", WgStatus {})
+    let now = seconds()
+    if status.peers.is_empty() { return }
+    if status.at > now || now - status.at > 3 {
+        options.wg_note = "WireGuard status expired"
+        return
+    }
+    options.wg = status.peers.clone()
+    options.wg_ready = options.wg[0].ready
+    options.wg_note = options.wg[0].note.clone()
+}
+
+priv fn wg_note(code: u32) -> str {
+    match code {
+        1 => "Connecting"
+        2 => "Connected"
+        3 => "Endpoint lookup failed"
+        4 => "UDP worker unavailable"
+        5 => "Handshake timed out. Retrying"
+        6 => "WireGuard library missing"
+        _ => "Invalid profile. Check keys, IPv4 address, endpoint, AllowedIPs and DNS"
+    }
+}
+
+// The default profile comes first and stays connected. Others connect while a device uses them.
+priv fn wg_order(names: Vec<str>, first: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names { if n == first { out.push(n.clone()) } }
+    for n in names { if n != first { out.push(n.clone()) } }
+    out
+}
+
+priv fn wg_wanted(profiles: Vec<Profile>, name: str) -> bool {
+    for p in profiles { if p.route == "wg:$name" { return true } }
+    false
+}
+
+priv fn wg_refresh(root: str, mut tunnels: Vec<WgTunnel>, profiles: Vec<Profile>, first: str, now: u64)
+    needs { Divert, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$root/wg"
+    let status = WgStatus { at: now }
+    let next: Vec<WgTunnel> = []
+    let info = Vec.filled<u8>(264, 0)
+    let names: Vec<str> = []
+    for file in std.sys.Fs.list(dir) ?? [] {
+        let name = file.name
+        if !name.ends_with(".conf") || names.len() >= 256 { continue }
+        let base = name[..name.len() - 5].clone()
+        if wg_name_ok(base) { names.push(base) }
+    }
+    for base in wg_order(names, first) {
+        let wanted = status.peers.is_empty() || wg_wanted(profiles, base)
+        if !wanted || next.len() >= 16 {
+            status.peers.push(WgProfile { name: base.clone(), idle: !wanted, note: if wanted { "Too many locations in use" } else { "Connects when picked" } })
+            continue
+        }
+        let t = WgTunnel { name: base.clone() }
+        for i in 0..tunnels.len() {
+            if tunnels[i].name == base {
+                t = tunnels.swap_remove(i) ?? return
+                break
+            }
+        }
+        let conf = std.sys.Fs.read("$dir/$base.conf") ?? []
+        let result = Divert.wg_config(mut t.handle, conf, mut info)
+        let code = result & 255
+        t.ready = code == 2
+        if !t.ready { t.flows.clear() }
+        let n = (result / 256).to_u64()
+        let host = ""
+        if n >= 10 && n <= info.len() {
+            t.ip = std.bytes.load_u32_be(info, 0)
+            t.dns = std.bytes.load_u32_be(info, 4)
+            t.mtu = read16(info, 8)
+            host = std.text.from_utf8_slice(info[10..n]) ?? ""
+        }
+        let i = t.flows.len()
+        while i > 0 {
+            i -= 1
+            let limit: u64 = if t.flows[i].query.is_some() { 8 } else if t.flows[i].proto == 6 { 600 } else { 60 }
+            if now > t.flows[i].seen + limit { let _ = t.flows.swap_remove(i) ?? return }
+        }
+        status.peers.push(WgProfile { name: base.clone(), endpoint: host, ready: t.ready, note: wg_note(code) })
+        next.push(move t)
+    }
+    for old in mut tunnels {
+        let _ = Divert.wg_config(mut old.handle, [], mut info)
+    }
+    tunnels = move next
+    if !status.peers.is_empty() || (std.sys.Fs.exists("$root/wg-status.json") ?? false) {
+        store_json("$root/wg-status.json", status)?
+    }
+}
+
+// Reject malformed options. Clamp both SYN and SYN-ACK so neither side
+// advertises a segment larger than the inner IPv4 MTU.
+priv fn wg_mss(mut wire: [u8], p: Packet, mtu: u16) -> bool {
+    if p.proto != 6 || p.flags & 2 == 0 { return true }
+    let i = (wire[0] & 15).to_u64() * 4 + 20
+    while i < p.offset {
+        let kind = wire[i]
+        if kind == 0 { break }
+        if kind == 1 {
+            i += 1
+            continue
+        }
+        if i + 2 > p.offset { return false }
+        let n = wire[i + 1].to_u64()
+        if n < 2 || i + n > p.offset { return false }
+        if kind == 2 {
+            if n != 4 { return false }
+            if read16(wire, i + 2) > mtu - 40 { wg_put16(mut wire, i + 2, mtu - 40) }
+        }
+        i += n
+    }
+    true
+}
+
+priv fn wg_port(mut t: WgTunnel, p: Packet, mac: str, client: u32, now: u64, move query: Option<WgQuery>) -> u16 {
+    if query.is_none() {
+        for f in mut t.flows {
+            if f.proto == p.proto && f.key == p.key && f.mac == mac && f.query.is_none() {
+                f.seen = now
+                return f.port
+            }
+        }
+        if p.proto == 6 && p.flags & 2 == 0 { return 0 }
+    }
+    let used: u64 = 0
+    for flow in t.flows { if flow.mac == mac { used += 1 } }
+    if used >= 512 || t.flows.len() >= 4096 { return 0 }
+    let port = t.next
+    t.next = if port == 65535 { 16384 } else { port + 1 }
+    for f in t.flows { if f.port == port { return 0 } }
+    t.flows.push(WgFlow { key: p.key.clone(), mac: mac.clone(), proto: p.proto, client, port, seen: now, query: move query })
+    port
+}
+
+// Pings have no ports, so the echo identifier takes that place. Phones ping
+// the internet to decide whether the network still works.
+priv fn wg_echo(wire: [u8], p: Packet, kind: u8) -> bool {
+    p.proto == 1 && wire[0] == 69 && wire.len() >= 28 && wire[20] == kind && wire[21] == 0
+}
+
+priv fn wg_forward(mut tunnels: Vec<WgTunnel>, route: str, tunnel: bool, mac: str, mut wire: [u8], now: u64) -> bool needs { Divert } {
+    if !tunnel { return Divert.send(mut wire, 0) != 0 }
+    let .Some(p) = packet(wire) else { return true }
+    for t in mut tunnels {
+        if !t.ready || route != "wg:${t.name}" { continue }
+        if wire[0] != 69 || wire.len() > t.mtu.to_u64() || !wg_mss(mut wire, p, t.mtu) { return true }
+        let ping = wg_echo(wire, p, 8)
+        if p.proto == 1 && !ping { return true }
+        if ping { p.key.sport = read16(wire, 24) }
+        let port = wg_port(mut t, p, mac, std.bytes.load_u32_be(wire, 12), now, .None)
+        if port == 0 { return true }
+        wg_put32(mut wire, 12, t.ip)
+        wg_put16(mut wire, if ping { 24 } else { 20 }, port)
+        let _ = Divert.wg_packet(t.handle, mut wire, 1)
+        return true
+    }
+    true
+}
+
+// Both client transports terminate locally. An independent NAT port binds
+// each filtered DNS question to its original request and SafeSearch target.
+priv fn wg_dns(mut tunnels: Vec<WgTunnel>, route: str, mac: str, p: Packet, wire: [u8], q: DnsQuery, target: str, ack: u32, now: u64) needs { Divert } {
+    for t in mut tunnels {
+        if !t.ready || route != "wg:${t.name}" || wire[0] != 69 { continue }
+        let data = dns_forward(q, target)
+        if data.is_empty() || data.len() + 28 > t.mtu.to_u64() { return }
+        let header: Vec<u8> = []
+        header.push_bytes(wire[..p.offset])
+        let query = WgQuery { wire: header, q: q.clone(), target: target.clone(), ack }
+        let port = wg_port(mut t, p, mac, std.bytes.load_u32_be(wire, 12), now, .Some(move query))
+        if port == 0 { return }
+        let out: Vec<u8> = []
+        out.push_u16_be(0x4500)
+        out.push_u16_be((28 + data.len()).to_u16())
+        out.push_u32_be(0)
+        out.push_u32_be(0x40110000)
+        out.push_u32_be(t.ip)
+        out.push_u32_be(t.dns)
+        out.push_u16_be(port)
+        out.push_u16_be(53)
+        out.push_u16_be((8 + data.len()).to_u16())
+        out.push_u16_be(0)
+        out.push_bytes(data)
+        let _ = Divert.wg_packet(t.handle, mut out, 1)
+        return
+    }
+}
+
+priv fn wg_return(f: WgFlow, p: Packet, mut data: [u8], mtu: u16) -> bool {
+    if p.proto != f.proto || p.key.src != f.key.dst || p.key.sport != f.key.port ||
+        p.key.port != f.port || !wg_mss(mut data, p, mtu) { return false }
+    wg_put32(mut data, 16, f.client)
+    wg_put16(mut data, if p.proto == 1 { 24 } else { 22 }, f.key.sport)
+    true
+}
+
+priv fn wg_drain(mut tunnels: Vec<WgTunnel>, clients: Vec<Client>, profiles: Vec<Profile>, fallback: str, options: RouteOptions, mut buf: [u8], now: u64) needs { Divert } {
+    for t in mut tunnels {
+        if !t.ready { continue }
+        for _ in 0..16 {
+            let n = Divert.wg_packet(t.handle, mut buf, 0).to_u64()
+            if n == 0 { break }
+            let .Some(p) = packet(buf[..n]) else { continue }
+            if buf[0] != 69 || std.bytes.load_u32_be(buf, 16) != t.ip { continue }
+            if p.proto == 1 {
+                if !wg_echo(buf[..n], p, 0) { continue }
+                p.key.port = read16(buf, 24)
+            }
+            for i in 0..t.flows.len() {
+                if t.flows[i].port != p.key.port { continue }
+                let f = t.flows[i].clone()
+                if identity(clients, f.key.src) != f.mac || effective_route(saved_route(profiles, f.mac), fallback, options) != "wg:${t.name}" { break }
+                if f.query is .Some(query) {
+                    if p.proto != 17 || p.key.sport != 53 || std.bytes.load_u32_be(buf, 12) != t.dns { break }
+                    let .Some(answer) = dns_answer(query.q, query.target, buf[p.offset..n]) else { break }
+                    let original = Packet { key: f.key.clone(), proto: f.proto, offset: query.wire.len() }
+                    if f.proto == 17 {
+                        if answer.len() > query.q.udp_size.to_u64() { answer = dns_truncated(query.q) }
+                        let _ = inject_reply(reply(query.wire, original, 0, 0, 0, answer))
+                    } else {
+                        original.ack = std.bytes.load_u32_be(query.wire, 28)
+                        let _ = send_and_close(query.wire, original, query.ack, dns_frame(answer))
+                    }
+                    let _ = t.flows.swap_remove(i) ?? return
+                    break
+                }
+                if !wg_return(f, p, mut buf[..n], t.mtu) { break }
+                t.flows[i].seen = now
+                let _ = Divert.send(mut buf[..n], 1)
+                break
+            }
+        }
+    }
+}
+
+priv fn wg_put16(mut b: [u8], i: u64, v: u16) {
+    b[i] = (v >> 8).to_u8()
+    b[i + 1] = (v & 255).to_u8()
+}
+
+priv fn wg_put32(mut b: [u8], i: u64, v: u32) {
+    wg_put16(mut b, i, (v >> 16).to_u16())
+    wg_put16(mut b, i + 2, (v & 65535).to_u16())
+}
