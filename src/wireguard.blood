@@ -39,8 +39,42 @@ priv fn wg_dhcp(p: Packet) -> bool {
     p.proto == 17 && p.key.sport == 68 && p.key.port == 67 && (p.key.dst == GATEWAY_IP || p.key.dst == "255.255.255.255")
 }
 
+// Tailscale's own servers are reached directly. Its peer traffic uses the
+// tunnel, because the leak guard blocks everything else a tunnelled device
+// sends through the uplink.
 priv fn wg_steer(route: str, p: Packet, lists: Lists) -> bool {
     route.starts_with("wg:") && !ts_service(p, lists) && !wg_dhcp(p)
+}
+
+// Four bytes, or none when the text is not an IPv4 address.
+priv fn ip4_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for _ in 0..4 {
+        if at >= text.len() { return [] }
+        let end = std.bytes.find_byte(text, at, text.len(), '.')
+        let n = std.num.parse_u64(text[at..end]) ?? return []
+        if n > 255 { return [] }
+        out.push(n.to_u8())
+        at = end + 1
+    }
+    if at != text.len() + 1 { return [] }
+    out
+}
+
+// Stop Windows from sending a second copy of tunnelled devices' packets.
+priv fn wg_guard(mut e: Engine, lists: Lists) needs { Divert, std.sys.Stdio } {
+    let clients: Vec<u8> = []
+    for c in e.clients {
+        if effective_route(saved_route(e.profiles, c.mac), e.new_devices, e.options).starts_with("wg:") {
+            clients.push_bytes(ip4_bytes(c.ip))
+        }
+    }
+    let code = Divert.guard(clients, lists.derp4)
+    if code != e.guard_error {
+        std.sys.Stdio.eprintln(if code == 0 { "tunnel leak guard active" } else { "tunnel leak guard failed ($code)" })
+    }
+    e.guard_error = code
 }
 
 priv fn wg_reason(route: str, options: RouteOptions) -> str {
@@ -189,16 +223,25 @@ priv fn wg_port(mut t: WgTunnel, p: Packet, mac: str, client: u32, now: u64, mov
     port
 }
 
+// Pings have no ports, so the echo identifier takes that place. Phones ping
+// the internet to decide whether the network still works.
+priv fn wg_echo(wire: [u8], p: Packet, kind: u8) -> bool {
+    p.proto == 1 && wire[0] == 69 && wire.len() >= 28 && wire[20] == kind && wire[21] == 0
+}
+
 priv fn wg_forward(mut tunnels: Vec<WgTunnel>, route: str, tunnel: bool, mac: str, mut wire: [u8], now: u64) -> bool needs { Divert } {
     if !tunnel { return Divert.send(mut wire, 0) != 0 }
     let .Some(p) = packet(wire) else { return true }
     for t in mut tunnels {
         if !t.ready || route != "wg:${t.name}" { continue }
         if wire[0] != 69 || wire.len() > t.mtu.to_u64() || !wg_mss(mut wire, p, t.mtu) { return true }
+        let ping = wg_echo(wire, p, 8)
+        if p.proto == 1 && !ping { return true }
+        if ping { p.key.sport = read16(wire, 24) }
         let port = wg_port(mut t, p, mac, std.bytes.load_u32_be(wire, 12), now, .None)
         if port == 0 { return true }
         wg_put32(mut wire, 12, t.ip)
-        wg_put16(mut wire, 20, port)
+        wg_put16(mut wire, if ping { 24 } else { 20 }, port)
         let _ = Divert.wg_packet(t.handle, mut wire, 1)
         return true
     }
@@ -238,7 +281,7 @@ priv fn wg_return(f: WgFlow, p: Packet, mut data: [u8], mtu: u16) -> bool {
     if p.proto != f.proto || p.key.src != f.key.dst || p.key.sport != f.key.port ||
         p.key.port != f.port || !wg_mss(mut data, p, mtu) { return false }
     wg_put32(mut data, 16, f.client)
-    wg_put16(mut data, 22, f.key.sport)
+    wg_put16(mut data, if p.proto == 1 { 24 } else { 22 }, f.key.sport)
     true
 }
 
@@ -250,6 +293,10 @@ priv fn wg_drain(mut tunnels: Vec<WgTunnel>, clients: Vec<Client>, profiles: Vec
             if n == 0 { break }
             let .Some(p) = packet(buf[..n]) else { continue }
             if buf[0] != 69 || std.bytes.load_u32_be(buf, 16) != t.ip { continue }
+            if p.proto == 1 {
+                if !wg_echo(buf[..n], p, 0) { continue }
+                p.key.port = read16(buf, 24)
+            }
             for i in 0..t.flows.len() {
                 if t.flows[i].port != p.key.port { continue }
                 let f = t.flows[i].clone()

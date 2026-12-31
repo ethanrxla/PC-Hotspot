@@ -59,9 +59,21 @@ priv fn stream_step(mut s: Stream, p: Packet, wire: [u8]) -> Step {
     }
 }
 
+// Outer names real Encrypted Client Hello uses in place of the hidden site.
+priv fn ech_front(name: str) -> bool {
+    let host = std.text.lower(name)
+    for front in ["cloudflare-ech.com", "encryptedsni.com", "public.tls-ech.dev", "cover.defo.ie"] {
+        if host == front || host.ends_with(".${front}") { return true }
+    }
+    false
+}
+
+// Chrome sends a decoy ECH extension (GREASE) on every connection, with the true site name outside,
+// so the extension alone proves nothing. The outer name is always checked against the lists. Real ECH
+// needs keys from DNS HTTPS records, which the DNS path strips; a known front name is still refused.
 priv fn hello_policy(rules: Rules, device: DevicePolicy, hello: Hello) -> Decision {
     let result = decide(rules, device, hello.name)
-    if hello.ech && !result.blocked && !result.explicitly_allowed {
+    if hello.ech && ech_front(hello.name) && !result.blocked && !result.explicitly_allowed {
         return Decision { blocked: true, rule: "ech" }
     }
     result

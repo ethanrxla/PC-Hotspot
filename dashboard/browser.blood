@@ -14,9 +14,77 @@ pub fn close_surface(id: u64) { let _ = std.hot.try_box_drop<Browser>(id) }
 @export("step_surface")
 pub fn step_surface(id: u64, ns: u64, kind: u32, mods: u32, x: i32, y: i32, mut out: [u32]) -> u32 {
     let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
-    let header = b.surface.step_with(mut b.state, ns, kind, mods, x, y, draw, on)
+    let used = bar_event(mut b, ns, kind, mods, x.to_f32() / 16.0, y.to_f32() / 16.0)
+    let header = if used { b.surface.step_with(mut b.state, ns, ui.engine.EV_TICK, 0, 0, 0, draw, on) } else { b.surface.step_with(mut b.state, ns, kind, mods, x, y, draw, on) }
+    // The bar shows the range this step laid out, so a change needs one more pass. A copy waits:
+    // its text belongs to the first frame's header.
+    if bar_sync(mut b) && !header.copy {
+        b.surface.win.invalidate()
+        header = b.surface.step_with(mut b.state, ns, ui.engine.EV_TICK, 0, 0, 0, draw, on)
+    }
     let _ = std.hot.try_box_put(id, move b)
     ui.web.write_header(header, mut out)
+}
+
+priv fn page_id() -> ui.Id { ui.key("root").child("content") }
+
+// Sends the page to offset `to`.
+priv fn bar_scroll(mut b: Browser, to: f32, ns: u64) {
+    let id = page_id()
+    let from = b.surface.win.scroll_of(id)
+    let _ = b.surface.win.eph.scroll_by(id, to - from, b.state.bar.most, ns)
+    b.surface.win.invalidate()
+}
+
+// Pointer events that belong to the scrollbar never reach the page. True when used.
+priv fn bar_event(mut b: Browser, ns: u64, kind: u32, mods: u32, x: f32, y: f32) -> bool {
+    let bar = b.state.bar
+    if kind == ui.engine.EV_MOVE {
+        if bar.held {
+            bar_scroll(mut b, bar_offset(bar, y), ns)
+            return true
+        }
+        let hot = bar_over(bar, x, y)
+        if hot != bar.hot {
+            b.state.bar.hot = hot
+            b.surface.win.invalidate()
+        }
+        return false
+    }
+    if kind == ui.engine.EV_DOWN && mods >> 8 == 0 && bar_over(bar, x, y) {
+        b.state.bar.grab = bar_press(bar, y)
+        b.state.bar.held = true
+        bar_scroll(mut b, bar_offset(b.state.bar, y), ns)
+        return true
+    }
+    if kind == ui.engine.EV_SCROLL && bar.hot {
+        bar_scroll(mut b, limit(bar.at - y, bar.most), ns)
+        return true
+    }
+    if (kind == ui.engine.EV_UP || kind == ui.engine.EV_BLUR) && bar.held {
+        b.state.bar.held = false
+        b.surface.win.invalidate()
+        return kind == ui.engine.EV_UP
+    }
+    false
+}
+
+// Copies the page's laid-out scroll range into the state. True when the bar must be redrawn.
+priv fn bar_sync(mut b: Browser) -> bool {
+    let was = b.state.bar
+    let now = was
+    now.most = 0.0
+    if b.surface.win.scroll_range_of(page_id()) is .Some(r) { now.most = r.most }
+    now.at = b.surface.win.scroll_of(page_id())
+    if b.surface.win.slab.shown.find(ui.key("root").child("bar")) is .Some(i) {
+        let r = b.surface.win.slab.shown.presented[i]
+        now.x = r.x
+        now.y = r.y
+        now.h = r.h
+    }
+    if now == was { return false }
+    b.state.bar = now
+    true
 }
 
 @export("edit_surface")

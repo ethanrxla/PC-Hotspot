@@ -48,7 +48,9 @@ $manager = [pscustomobject]@{
     Polls = 0
     DiscoveryWaits = 0
 }
-$manager | Add-Member ScriptMethod GetCurrentAccessPointConfiguration { return @{} }
+$manager | Add-Member ScriptMethod GetCurrentAccessPointConfiguration {
+    [pscustomobject]@{ Ssid = 'fixture'; Band = 'Auto'; AuthenticationKind = 'Wpa2' }
+}
 $manager | Add-Member ScriptMethod GetTetheringClients {
     if ($this.FailSnapshot) { throw 'Simulated device query failure' }
     [pscustomobject]@{
@@ -137,6 +139,9 @@ try {
     try { Invoke-HotspotWatchdog $process $manager $work } catch { $rejected = $true }
     Assert-Result ($rejected -and !$manager.Started) 'stale heartbeat prevents startup'
     [IO.File]::WriteAllText($heartbeat, "$PID")
+    # exFAT may round a write timestamp into the next two-second interval.
+    # Model a recent heartbeat without changing the production freshness check.
+    [IO.File]::SetLastWriteTimeUtc($heartbeat, [datetime]::UtcNow.AddSeconds(-3))
     $manager.Retries = 4
     Invoke-HotspotWatchdog $process $manager $work
     $final = [IO.File]::ReadAllText("$work/status.json") | ConvertFrom-Json

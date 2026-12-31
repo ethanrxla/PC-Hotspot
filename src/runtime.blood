@@ -7,13 +7,14 @@ priv fn refresh_leases(root: str, mut e: Engine, now: u64) needs { std.sys.Fs } 
     if std.sys.Fs.exists("$root/leases.reset")? {
         let generation = std.sys.Fs.read("$root/leases.reset")?
         e.clients.clear()
+        e.leases.clear()
         e.tickets.clear()
         e.streams.clear()
         std.sys.Fs.remove("$root/leases.reset")?
         std.sys.Fs.write_atomic("$root/leases.ack", generation)?
         return
     }
-    e.clients = read_json<Vec<Client>>("$root/devices.json", [])
+    e.clients = with_leases(read_json<Vec<Client>>("$root/devices.json", []), mut e.leases, now)
     prune_tickets(mut e.tickets, e.clients, now)
 }
 
@@ -52,6 +53,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 if e.counters.day != now / 86400 { e.counters = Counters { day: now / 86400 } }
                 e.alternate = preferences(root).alternate
                 tick = now
+                e.quic_errors = 0
                 expire(mut e.streams, now)
                 if snapshots.try_recv() is .Ok(snapshot) { lists = snapshot }
                 e.profiles = profiles_at(root) ?? return false
@@ -61,6 +63,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 tor_supervise(mut e.tor, root, now)
                 wg_refresh(root, mut e.wg, e.profiles, settings.vpn, now)?
                 e.options = route_options(root)
+                wg_guard(mut e, lists)
                 e.ssid = read_json("$root/status.json", Status {}).ssid
                 traffic_tick(mut e.traffic, read_json("$root/status.json", Status {}), e.clients, now)
                 store_json("$root/counters.json", e.counters)?

@@ -257,3 +257,15 @@ test "portal console categories never reflect queries or unknown verbs" {
     assert portal_category(rt_request("GET /portal?secret HTTP/1.1\r\n")) == "GET page"
     assert portal_category(rt_request("PRIVATE /private HTTP/1.1\r\n")) == "other probe"
 }
+
+test "a restart forgets addresses learned from DHCP" {
+    provide { std.sys.MemFs } {
+        let e = Engine {}
+        learn_lease(mut e, Lease { mac: "02:00:00:00:00:01", ip: "192.168.137.20", at: 100 })
+        std.sys.Fs.write_atomic("leases.reset", "again")?
+        refresh_leases(".", mut e, 101)?
+        assert e.leases.is_empty() && e.clients.is_empty()
+        refresh_leases(".", mut e, 102)?
+        assert identity(e.clients, "192.168.137.20").is_empty()
+    }
+}

@@ -2,6 +2,8 @@
 
 PC-Hotspot monitors devices connected to Windows Mobile Hotspot. Tell users before they join. The engine records device identifiers, DNS names, visible TLS server names, decisions and matching rules locally in the administrator-only ProgramData directory. Logs expire after seven days by default. Each daily file resets at 8 MiB. The dashboard reads at most the last 128 KiB per day and shows up to 200 records. Failed request writes increment log_errors without changing filtering. If critical state or heartbeat writes fail, the engine stops sharing. Allowed DNS queries use Cloudflare Families on Direct and the portal. Tor clients use Tor's resolver. No request logs are uploaded.
 
+See [hotspot connectivity and filtering](docs/filtering.md) for device checks, domain sources and tunnel behavior.
+
 ## Build
 
 Use 64-bit Windows 11, a Mobile Hotspot capable Wi-Fi adapter, Ethernet uplink, Direct3D 12, Blood 0.0.26, LLVM with lld-link and wasm-ld, MSVC Build Tools and Windows SDK. Blood for Windows is experimental. The dashboard's `ui` and `ui.web` packages come from the fork [ethanrxla/blood](https://github.com/ethanrxla/blood) (branch `ui/text-selection`, [PR](https://github.com/ethanrxla/blood/pull/1)), which adds text selection and copy to Blood's UI on top of 0.0.26. `dashboard/package.blood` pins them with `.Git { url, rev, path }` and `package.lock` records the commit. The browser host JS (`build/web/*.js`) must come from a checkout of that same commit. Run from the project root in PowerShell.
@@ -91,7 +93,7 @@ Screenshots use synthetic demo data.
 
 ## Coverage and limits
 
-New clients use filtered mode. Per-device allows take priority over denies. Strict mode restricts domains to the allowlist. Off exempts a device. The resolver intercepts DNS, enforces SafeSearch and strips HTTPS/SVCB. HaGeZi, OISD and StevenBlack feeds cover adult and bypass names. X4B, Tor exit and DoH address lists supplement port and TLS ClientHello checks. Filtered UDP 443 is dropped to force TCP fallback. Lists refresh daily with last-good caching. Only add trusted public HTTPS domain lists without embedded credentials. Custom text feeds need a final newline.
+New clients use filtered mode. Per-device allows take priority over denies. Strict mode restricts domains to the allowlist. Off exempts a device. The resolver intercepts DNS, enforces SafeSearch and strips HTTPS/SVCB. HaGeZi, OISD, StevenBlack and Bon-Appetit feeds cover adult and bypass names. X4B, Tor exit and DoH address lists supplement port and TLS ClientHello checks. The engine blocks filtered UDP 443 and sends rate-limited rejections to known IPv4 hotspot clients so they can retry over TCP. Lists refresh daily with last-good caching. Only add trusted public HTTPS domain lists without embedded credentials. Custom text feeds need a final newline.
 
 Only clients on this PC hotspot are covered. Keep the Xfinity Wi-Fi password private. No packet flag identifies adult content. Disguised VPNs over 443, cellular data and content on allowed sites can bypass these controls. Use Screen Time, Family Link or Microsoft Family on devices too.
 
