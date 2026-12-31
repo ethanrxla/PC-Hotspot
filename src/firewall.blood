@@ -211,15 +211,37 @@ priv fn firewall_action(f: Firewall, mut score: Score, mac: str, p: Packet, devi
     base
 }
 
-// Revoke buffered approvals, proxy sockets and NAT mappings together.
-// A non-SYN segment without its approval is reset by dispatch.
+// A device-scoped edit must not disconnect other devices. Changing an
+// all-device rule invalidates every cached approval, including proxy state.
+priv fn affected_devices(old: Firewall, next: Firewall) -> Vec<str> {
+    let out: Vec<str> = []
+    for mac in next.cut { if !old.cut.contains(mac) { out.push(mac.clone()) } }
+    for r in old.rules { if r.enabled && !next.rules.contains(r) { out.push(r.mac.clone()) } }
+    for r in next.rules { if r.enabled && !old.rules.contains(r) { out.push(r.mac.clone()) } }
+    out
+}
+
+priv fn revoke_streams(mut streams: Vec<Stream>, changed: Vec<str>, cut: Vec<str>) {
+    streams.retain(|s| !cut.contains(s.mac) && (s.portal || (!changed.contains("") && !changed.contains(s.mac))))
+}
+
 priv fn install_firewall(mut e: Engine, move f: Firewall) needs { Divert } {
     if e.firewall == f { return }
-    revoke_streams(mut e.streams, f)
-    for flow in e.tor.flows { Divert.tor_close(flow.fd) }
-    e.tor.flows.clear()
-    for t in mut e.wg { t.flows.clear() }
+    let changed = affected_devices(e.firewall, f)
+    revoke_streams(mut e.streams, changed, f.cut)
+    let all = changed.contains("")
+    for flow in e.tor.flows {
+        if all || changed.contains(flow.mac) { Divert.tor_close(flow.fd) }
+    }
+    e.tor.flows.retain(|flow| !all && !changed.contains(flow.mac))
+    for t in mut e.wg { t.flows.retain(|flow| !all && !changed.contains(flow.mac)) }
+    e.score.hits.retain(|h| !h.key.starts_with("own-") || current_hit(f, h.key))
     e.firewall = f
+}
+
+priv fn current_hit(f: Firewall, key: str) -> bool {
+    for r in f.rules { if key == "own-${r.id}" { return true } }
+    false
 }
 
 priv fn refresh_firewall(root: str, mut e: Engine, first: bool) needs { Divert, std.sys.Fs } {
@@ -238,8 +260,4 @@ priv fn refresh_firewall(root: str, mut e: Engine, first: bool) needs { Divert, 
         e.score.damaged = false
     }
     e.score.revision = e.firewall.revision
-}
-
-priv fn revoke_streams(mut streams: Vec<Stream>, f: Firewall) {
-    streams.retain(|s| s.portal && !f.cut.contains(s.mac))
 }

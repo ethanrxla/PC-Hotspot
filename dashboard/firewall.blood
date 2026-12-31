@@ -73,7 +73,7 @@ priv fn wall_receive(mut s: State, ok: bool, body: str) {
         s.wall.loaded = true
     } else if ok && (try std.json.decode<Firewall>(body)) is .Ok(config) {
         s.wall.config = config
-        s.wall.value = ""
+        if s.wall.kind != "protocol" { s.wall.value = "" }
         s.notice = "Saved"
     } else {
         s.notice = std.json.decode<str>(body) ?? "Firewall unavailable"
@@ -87,7 +87,7 @@ priv fn wall_change(mut s: State, command: str, id: u64) {
     let mac = s.wall.mac.clone()
     match command {
         "add" => {
-            let value = s.wall.value.trim()
+            let value = if s.wall.kind == "protocol" && s.wall.value.is_empty() { "TCP" } else { s.wall.value.trim() }
             if s.wall.kind == "site" { value = std.url.domain_to_ascii_with(value, check_hyphens: false) ?? "" }
             if value.is_empty() || f.rules.len() >= 128 { s.notice = "Enter a value. Maximum 128 rules."; return }
             f.rules.push(FirewallRule { id: f.revision, mac, kind: s.wall.kind.clone(), value, allow: s.wall.allow, enabled: true })
@@ -100,7 +100,7 @@ priv fn wall_change(mut s: State, command: str, id: u64) {
         "delete" => f.rules.retain(|r| r.id != id)
         _ => return
     }
-    if s.demo { s.wall.config = f; s.wall.value = ""; return }
+    if s.demo { s.wall.config = f; if s.wall.kind != "protocol" { s.wall.value = "" }; return }
     send(mut s, "POST", "firewall", std.json.encode(f))
     wall_poll(mut s)
     s.notice = "Saving..."
@@ -115,6 +115,7 @@ priv fn wall_devices(s: State) -> Vec<str> {
 }
 
 priv fn wall_next(mut s: State) {
+    s.notice = ""
     let devices = wall_devices(s)
     for i in 0..devices.len() {
         if devices[i] == s.wall.mac { s.wall.mac = devices[(i + 1) % devices.len()].clone(); return }
@@ -138,14 +139,14 @@ priv fn firewall_page(s: State, mut v: ui.View<Msg>) {
     v.col("firehead", ui.Box { gap: 5.0 }) { mut v =>
         v.row("top", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             txt(mut v, "title", "Firewall", 26.0, ui.FACE_BOLD, INK)
-            if s.demo { badge(mut v, "demo", "DEMO", GOLD) }
+            if s.demo && s.compact { badge(mut v, "demo", "DEMO", GOLD) }
             if s.compact { v.space(); button(mut v, "back", "Overview", 0, .Page("Overview")) }
         }
         lines(mut v, "scope", ["Protects hotspot devices only.", "Excludes this PC and other Wi-Fi."], 13.0, MUTED)
     }
     v.col("arcade", ui.Box { style: cs }) { mut v =>
         v.row("scores", ui.Box { align: .Center, pad: ui.Insets.xy(16.0, 12.0), gap: 12.0 }) { mut v =>
-            txt(mut v, "score", "SCORE  ${score.today}", 16.0, ui.FACE_MONO, INK)
+            txt(mut v, "score", "TODAY  ${score.today}", 16.0, ui.FACE_MONO, INK)
             v.space()
             txt(mut v, "high", "HIGH  ${score.high}", 16.0, ui.FACE_MONO, GOLD)
         }
@@ -199,8 +200,8 @@ priv fn firewall_page(s: State, mut v: ui.View<Msg>) {
             v.col("rule$id", ui.Box { gap: 7.0 }) { mut v =>
                 divider(mut v, "line")
                 v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    badge(mut v, "action", if r.allow { "ALLOW" } else if r.kind == "ip" { "BLOCK" } else { "PARTIAL" }, if r.allow { SAFE } else { EMBER })
-                    cell(mut v, "value", r.value, 0.0, 14.0, ui.FACE_MONO, INK)
+                    badge(mut v, "action", wall_action(w, r), if r.allow { SAFE } else { EMBER })
+                    cell(mut v, "value", "${r.kind}  ${r.value}", 0.0, 14.0, ui.FACE_MONO, INK)
                     txt(mut v, "hits", wall_count(score, "own-$id"), 13.0, ui.FACE_MONO, GOLD)
                 }
                 v.row("edit", ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -234,4 +235,16 @@ priv fn firewall_page(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+// A transport exception cannot be represented by a forwarding-layer IP mask.
+priv fn wall_action(w: Wall, rule: FirewallRule) -> str {
+    if rule.allow { return "ALLOW" }
+    if rule.kind != "ip" || w.score.guard != 0 { return "PARTIAL" }
+    for earlier in w.config.rules {
+        if earlier.id == rule.id { break }
+        if earlier.enabled && earlier.allow && (earlier.kind == "port" || earlier.kind == "protocol") &&
+            (earlier.mac.is_empty() || rule.mac.is_empty() || earlier.mac == rule.mac) { return "PARTIAL" }
+    }
+    "BLOCK"
 }

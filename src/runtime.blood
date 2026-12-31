@@ -66,7 +66,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 e.options = route_options(root)
                 wg_guard(mut e, lists)
                 e.score.updated = now
-                let _ = try store_json("$root/score.json", e.score)
+                store_json("$root/score.json", e.score) ?? { e.counters.log_errors += 1 }
                 e.ssid = read_json("$root/status.json", Status {}).ssid
                 traffic_tick(mut e.traffic, read_json("$root/status.json", Status {}), e.clients, now)
                 store_json("$root/counters.json", e.counters)?
