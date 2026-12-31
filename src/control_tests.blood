@@ -104,7 +104,8 @@ test "bounded log tail skips partial lines and write failures preserve filtering
         assert recent_text("large") == "recent\n"
         let stats = Counters {}
         std.sys.Fs.write_atomic("file", "no directory")?
-        record("file", mut stats, "a", rt_packet("192.0.2.1", 53, 17), "dns", "example.test", Decision { blocked: true, rule: "test" })
+        let score = Score {}
+        record("file", mut stats, mut score, "a", rt_packet("192.0.2.1", 53, 17), "dns", "example.test", Decision { blocked: true, rule: "test" })
         assert stats.blocked == 1 && stats.log_errors == 1
     }
 }

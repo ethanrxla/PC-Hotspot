@@ -147,7 +147,118 @@ DWORD pc_guard(const BYTE *clients, size_t n, const BYTE *exempt, size_t m) {
     return 0;
 }
 
+// FIREWALL
+#include <ws2tcpip.h>
+
+UINT64 pc_local_day(void) {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    return (UINT64)t.wYear * 10000 + t.wMonth * 100 + t.wDay;
+}
+
+// IPFORWARD exposes source and destination, but neither protocol nor port.
+// A private sublayer keeps soft permits from overriding the tunnel guard.
+// All replacement filters commit together. Closing the dynamic session
+// releases both the filters and the sublayer.
+DEFINE_GUID(fire_layer6, 0x7b964818, 0x19c7, 0x493a, 0xb7, 0x1f, 0x83, 0x2c, 0x36, 0x84, 0xd2, 0x8c);
+DEFINE_GUID(fire_sub, 0xa081c5dd, 0xf761, 0x422c, 0x8b, 0x69, 0x76, 0x36, 0xc4, 0x4b, 0xdf, 0x89);
+#define FIRE_MAX 32768
+static HANDLE fire;
+static UINT64 fire_ids[FIRE_MAX], pending_ids[FIRE_MAX];
+static size_t fire_count, fire_size;
+static char fire_saved[4194304], fire_text[4194305];
+
+static DWORD fire_add(char *line, size_t i) {
+    char *op = strchr(line, ' ');
+    if (!op || i >= FIRE_MAX) return ERROR_INVALID_DATA;
+    *op++ = 0;
+    int v6 = strchr(line, ':') != NULL;
+    int af = v6 ? AF_INET6 : AF_INET;
+    FWP_BYTE_ARRAY16 src = {0}, dst = {0};
+    FWP_V4_ADDR_AND_MASK a4 = {0};
+    FWP_V6_ADDR_AND_MASK a6 = {0};
+    if (InetPtonA(af, line, src.byteArray16) != 1) return ERROR_INVALID_DATA;
+    FWPM_FILTER_CONDITION0 c[2] = {
+        {.fieldKey = guard_src, .matchType = FWP_MATCH_EQUAL},
+        {.fieldKey = guard_dst, .matchType = FWP_MATCH_EQUAL}
+    };
+    if (v6) {
+        c[0].conditionValue.type = FWP_BYTE_ARRAY16_TYPE;
+        c[0].conditionValue.byteArray16 = &src;
+    } else {
+        c[0].conditionValue.type = FWP_UINT32;
+        c[0].conditionValue.uint32 = be32(src.byteArray16);
+    }
+    if (*op != '!') {
+        if (*op != '+' && *op != '-') return ERROR_INVALID_DATA;
+        char *ip = op + 1, *slash = strchr(ip, '/');
+        unsigned bits = v6 ? 128 : 32;
+        if (slash) {
+            *slash++ = 0;
+            char *end;
+            unsigned long value = strtoul(slash, &end, 10);
+            if (end == slash || *end || value > bits) return ERROR_INVALID_DATA;
+            bits = value;
+        }
+        if (InetPtonA(af, ip, dst.byteArray16) != 1) return ERROR_INVALID_DATA;
+        if (v6) {
+            for (unsigned j = 0; j < bits; j++)
+                a6.addr[j/8] |= dst.byteArray16[j/8] & (128u >> (j%8));
+            a6.prefixLength = (UINT8)bits;
+            c[1].conditionValue.type = FWP_V6_ADDR_MASK;
+            c[1].conditionValue.v6AddrMask = &a6;
+        } else {
+            a4.mask = bits ? UINT32_MAX << (32 - bits) : 0;
+            a4.addr = be32(dst.byteArray16) & a4.mask;
+            c[1].conditionValue.type = FWP_V4_ADDR_MASK;
+            c[1].conditionValue.v4AddrMask = &a4;
+        }
+    }
+    UINT64 weight = FIRE_MAX - i;
+    FWPM_FILTER0 f = {.displayData.name = L"PC-Hotspot device firewall",
+        .layerKey = v6 ? fire_layer6 : guard_layer, .subLayerKey = fire_sub,
+        .action.type = *op == '+' ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK,
+        .numFilterConditions = *op == '!' ? 1 : 2, .filterCondition = c};
+    f.weight.type = FWP_UINT64;
+    f.weight.uint64 = &weight;
+    return FwpmFilterAdd0(fire, &f, NULL, &pending_ids[i]);
+}
+
+DWORD pc_firewall(const BYTE *data, size_t n) {
+    if (n > sizeof fire_saved) return ERROR_BUFFER_OVERFLOW;
+    if (n == fire_size && (!n || !memcmp(data, fire_saved, n))) return 0;
+    DWORD err;
+    if (!fire) {
+        FWPM_SESSION0 s = {.flags = FWPM_SESSION_FLAG_DYNAMIC};
+        if ((err = FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &s, &fire))) { fire = NULL; return err; }
+        FWPM_SUBLAYER0 sub = {.subLayerKey = fire_sub, .displayData.name = L"PC-Hotspot device rules", .weight = 0xfffe};
+        if ((err = FwpmSubLayerAdd0(fire, &sub, NULL))) {
+            FwpmEngineClose0(fire); fire = NULL; return err;
+        }
+    }
+    if (n) memcpy(fire_text, data, n);
+    fire_text[n] = 0;
+    if ((err = FwpmTransactionBegin0(fire, 0))) return err;
+    for (size_t i = 0; !err && i < fire_count; i++) err = FwpmFilterDeleteById0(fire, fire_ids[i]);
+    size_t count = 0;
+    for (char *p = fire_text; !err && p < fire_text + n;) {
+        char *next = strchr(p, '\n');
+        if (!next) { err = ERROR_INVALID_DATA; break; }
+        *next = 0;
+        err = fire_add(p, count++);
+        p = next + 1;
+    }
+    if (!err) err = FwpmTransactionCommit0(fire);
+    if (err) { FwpmTransactionAbort0(fire); return err; }
+    memcpy(fire_ids, pending_ids, count * sizeof *fire_ids);
+    if (n) memcpy(fire_saved, data, n);
+    fire_size = n;
+    fire_count = count;
+    return 0;
+}
+
 void pc_close(void) {
+    if (fire) { FwpmEngineClose0(fire); fire = NULL; fire_count = fire_size = 0; }
     if (guard) { FwpmEngineClose0(guard); guard = NULL; guard_count = 0; guard_n = guard_m = 0; }
     for (int i = 0; i < 2; ++i) {
         Slot *s = &slot[i];

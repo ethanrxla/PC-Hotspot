@@ -209,6 +209,10 @@ priv fn authorized(headers: AdminHeaders, token: str) -> bool {
         !token.is_empty() && headers.auth == "Bearer $token"
 }
 
+priv fn admin_access(headers: AdminHeaders, token: str, session: str) -> bool {
+    authorized(headers, token) || (session.len() == 64 && authorized(headers, session))
+}
+
 priv layer Control(root: str, token: str, win: str): http.App needs { Protection, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/dashboard", 9)?
@@ -224,6 +228,8 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
         b.add(.Get, "/api/routing/default", 18)?
         b.add(.Post, "/api/routing/default", 19)?
         b.add(.Get, "/api/route/tor-check", 30)?
+        b.add(.Get, "/api/firewall", 35)?
+        b.add(.Post, "/api/firewall", 36)?
         b.add(.Get, "/api/spectrum", 33)?
         b.add(.Post, "/api/spectrum/scan", 34)?
         b.add(.Post, "/api/portal/choose", 31)?
@@ -256,12 +262,14 @@ priv layer Control(root: str, token: str, win: str): http.App needs { Protection
             origin: req.header("origin") ?? "",
             auth: req.header("authorization") ?? ""
         }
-        if !authorized(headers, token) && !(session.len() == 64 && authorized(headers, session)) {
+        if !admin_access(headers, token, session) {
             return http.Response.json(403, "local admin token required")
         }
         if http.unmatched_response(req) is .Some(r) { return r }
         match req.route_id {
             9 => http.Response.json(200, dashboard(root)).with_header("Cache-Control", "no-store")
+            35 => http.Response.json(200, firewall_view(root)).with_header("Cache-Control", "no-store")
+            36 => save_firewall(root, req.json<Firewall>() ?? return http.Response.json(400, "Invalid firewall"))
             33 => http.Response.json(200, read_json("$root/spectrum.json", Spectrum {})).with_header("Cache-Control", "no-store")
             34 => {
                 std.sys.Fs.write_atomic("$root/scan", "1") ?? return http.Response.json(500, "cannot queue scan")

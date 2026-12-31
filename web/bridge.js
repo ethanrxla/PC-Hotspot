@@ -113,6 +113,7 @@ export async function renderer(back) {
     if (!programs) setup()
     const {e, handle} = wasm
     const u = take(Float32Array, (p, n) => e.dashboard_uniforms(handle, BigInt(Math.round(now * 1e6)), p, n))
+    if (u[3]) chartDirty = true
     gl.viewport(0, 0, back.width, back.height)
     gl.disable(gl.BLEND)
     gl.useProgram(programs.back)

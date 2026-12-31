@@ -52,6 +52,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 if tick == 0 || e.counters.day != now / 86400 { rotate(root, now / 86400)? }
                 if e.counters.day != now / 86400 { e.counters = Counters { day: now / 86400 } }
                 e.alternate = preferences(root).alternate
+                refresh_firewall(root, mut e, tick == 0)
                 tick = now
                 e.quic_errors = 0
                 expire(mut e.streams, now)
@@ -64,6 +65,8 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
                 wg_refresh(root, mut e.wg, e.profiles, settings.vpn, now)?
                 e.options = route_options(root)
                 wg_guard(mut e, lists)
+                e.score.updated = now
+                store_json("$root/score.json", e.score) ?? { e.counters.log_errors += 1 }
                 e.ssid = read_json("$root/status.json", Status {}).ssid
                 traffic_tick(mut e.traffic, read_json("$root/status.json", Status {}), e.clients, now)
                 store_json("$root/counters.json", e.counters)?
@@ -78,7 +81,7 @@ priv fn capture(root: str, snapshots: std.sync.Channel<Lists>, indices: Vec<u32>
             if !tor_pump(mut e, std.sys.Clock.now() / 1_000_000) { return false }
             wg_drain(mut e.wg, e.clients, e.profiles, e.new_devices, e.options, mut buffer, now)
             let n = Divert.receive(mut buffer, mut index, mut layer)
-            if n < 0 { return false }
+            if n < 0 || n.to_u64() > buffer.len() { return false }
             if n > 0 && !dispatch(root, mut e, lists, mut buffer[..n.to_u64()], layer, index, jobs) { return false }
         }
     }

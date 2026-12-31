@@ -108,11 +108,15 @@ priv struct State {
     polling: bool = false
     reduced: bool = false
     bar: Bar = Bar {}
+    wall: Wall = Wall {}
+    compact: bool = false
     spectrum: Spectrum = Spectrum {}
     camera: Camera = Camera {}
 }
 
 priv enum Msg {
+    AnimateWall,
+    WallKind(str), WallValue(str), WallAllow, WallNext, WallChange(str, u64),
     Page(str), Token(str), ShowToken, Login, Restart, Refresh,
     Edit(str), Alias(str, str), Route(str, str), Apply(str), Mode(str, str), BlockVpn(str, bool), Domain(str), Allow, Deny,
     Kind(str), Result(str), Client(str), Search(str), Pause, Clear, Block(str, str), Unblock(str, str),
@@ -210,10 +214,17 @@ priv fn set_draft(mut s: State, move d: Draft) {
 priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let tick = msg is .Tick
     match move msg {
+        .AnimateWall => { s.wall.animating = false; s.wall.frame += 50; if s.demo && s.wall.frame >= 2300 { s.wall.frame = 0 } }
+        .WallKind(k) => { s.wall.kind = k; s.wall.value = if s.wall.kind == "protocol" { "TCP" } else { "" } }
+        .WallValue(value) => s.wall.value = value
+        .WallAllow => s.wall.allow = !s.wall.allow
+        .WallNext => wall_next(mut s)
+        .WallChange(command, id) => wall_change(mut s, command, id)
         .Page(page) => {
             s.page = page
             s.password = ""
             s.notice = ""
+            wall_poll(mut s)
             if s.page == "Spectrum" { poll_spectrum(mut s) }
         }
         .Token(value) => s.token = unmask(s.token, value, s.token_shown)
@@ -328,11 +339,16 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         .Tick => {
             if s.demo { demo_step(mut s.data) }
             else {
-                let idle = s.queue.is_empty()
+                let idle = s.queue.is_empty() && s.sent.is_empty()
                 poll_dashboard(mut s)
+                if idle { wall_poll(mut s) }
                 if s.page == "Spectrum" && idle { poll_spectrum(mut s) }
             }
         }
+    }
+    if s.page == "Firewall" && !s.glass && !s.reduced && !s.wall.animating && !s.wall.batch.is_empty() && (s.demo || s.wall.frame < 2000) {
+        s.wall.animating = true
+        cmds.after(std.time.millis(50), .AnimateWall)
     }
     if tick || !s.polling {
         s.polling = true
@@ -394,6 +410,7 @@ priv fn receive(mut s: State, id: u64, status: u32, body: str) {
             s.data = data
             s.online = true
         }
+        "firewall" => wall_receive(mut s, ok, body)
         "spectrum" => {
             if ok && (try std.json.decode<Spectrum>(body)) is .Ok(data) { s.spectrum = data }
         }
@@ -428,6 +445,7 @@ priv fn boot(mut s: State, query: str) {
         if part == "demo" {
             s.data = demo_data()
             s.spectrum = demo_spectrum()
+            s.wall = demo_wall()
             s.demo = true
             s.online = true
             if s.page == "Login" { s.page = "Overview" }
@@ -442,6 +460,7 @@ priv fn boot(mut s: State, query: str) {
                 "devices" => "Devices"
                 "traffic" => "Traffic"
                 "spectrum" => "Spectrum"
+                "firewall" => "Firewall"
                 "requests" => "Requests"
                 "network" => "Network"
                 "settings" => "Routing"

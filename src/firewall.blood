@@ -1,0 +1,263 @@
+namespace hotspot
+
+@derive(std.Json, Eq)
+priv struct FirewallRule {
+    id: u64
+    mac: str
+    kind: str
+    value: str
+    allow: bool
+    enabled: bool
+}
+
+@derive(std.Json, Eq)
+priv struct Firewall {
+    revision: u64
+    rules: Vec<FirewallRule>
+    cut: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Hit { key: str, count: u64 }
+
+@derive(std.Json)
+priv struct Score {
+    day: u64 = 0
+    today: u64 = 0
+    high: u64 = 0
+    hits: Vec<Hit> = []
+    recent: Vec<str> = []
+    guard: u32 = 0
+    damaged: bool = false
+    revision: u64 = 0
+    updated: u64 = 0
+}
+
+@derive(std.Json)
+priv struct FirewallView { config: Firewall, score: Score }
+
+priv fn empty_firewall() -> Firewall { Firewall { revision: 0, rules: [], cut: [] } }
+
+priv fn valid_firewall(f: Firewall) -> bool {
+    if f.rules.len() > 128 || f.cut.len() > 254 || f.revision > 9007199254740991 { return false }
+    let last: u64 = 0
+    for r in f.rules {
+        if r.id <= last || r.id > f.revision || r.value.len() > 253 || r.value.is_empty() { return false }
+        last = r.id
+        if !r.mac.is_empty() && mac_text(r.mac) != r.mac { return false }
+        match r.kind {
+            "site" => { if domain_name(r.value) != r.value || !r.value.contains(".") { return false } }
+            "ip" => { if policy_network(r.value).is_none() { return false } }
+            "port" => {
+                let n = std.num.parse_u64(r.value) ?? return false
+                if n == 0 || n > 65535 || "$n" != r.value { return false }
+            }
+            "protocol" => { if r.value != "TCP" && r.value != "UDP" { return false } }
+            _ => return false
+        }
+    }
+    let seen: Vec<str> = []
+    for m in f.cut {
+        if m.is_empty() || mac_text(m) != m || seen.contains(m) { return false }
+        seen.push(m.clone())
+    }
+    true
+}
+
+priv fn parse_firewall(raw: str) -> Option<Firewall> {
+    if raw.len() > 131072 { return .None }
+    let f = std.json.decode<Firewall>(raw) ?? return .None
+    if !valid_firewall(f) { return .None }
+    .Some(f)
+}
+
+priv fn firewall_at(root: str) -> Option<Firewall> needs { std.sys.Fs } {
+    let path = "$root/firewall.json"
+    if !(std.sys.Fs.exists(path) ?? true) {
+        if std.sys.Fs.exists("$root/firewall-good.json") ?? true { return .None }
+        return .Some(empty_firewall())
+    }
+    parse_firewall(std.sys.Fs.read_text(path) ?? return .None)
+}
+
+priv fn firewall_view(root: str) -> FirewallView needs { std.sys.Fs } {
+    let score = read_json("$root/score.json", Score {})
+    if score.today > 9007199254740991 || score.high > 9007199254740991 || score.updated > 9007199254740991 { score = Score {} }
+    let config = firewall_at(root) ?? {
+        score.damaged = true
+        parse_firewall(std.sys.Fs.read_text("$root/firewall-good.json") ?? "") ?? empty_firewall()
+    }
+    FirewallView { config, score }
+}
+
+// Optimistic revision check under the same lock as the atomic replacement.
+// Existing IDs cannot be reassigned to a different rule or inherit its hits.
+priv fn save_firewall(root: str, input: Firewall) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !valid_firewall(input) { return http.Response.json(400, "Invalid rule or limit exceeded") }
+    let lock = std.sys.Fs.lock_path_within("$root/firewall.json", std.time.millis(250)) ?? return http.Response.json(503, "Busy")
+    defer std.sys.Fs.Lock.release(move lock)
+    let old = firewall_at(root) ?? return http.Response.json(409, "Repair firewall.json first")
+    if input.revision != old.revision + 1 { return http.Response.json(409, "Refresh and retry") }
+    for r in input.rules {
+        if r.id == input.revision { continue }
+        let found = false
+        for prev in old.rules {
+            if prev.id == r.id && prev.mac == r.mac && prev.kind == r.kind && prev.value == r.value && prev.allow == r.allow { found = true }
+        }
+        if !found { return http.Response.json(400, "Invalid rule identity") }
+    }
+    store_json("$root/firewall.json", input) ?? return http.Response.json(500, "Save failed")
+    store_json("$root/firewall-good.json", input) ?? return http.Response.json(500, "Backup failed")
+    http.Response.json(200, input)
+}
+
+priv fn score_day(mut s: Score, day: u64) {
+    if s.day != day {
+        s.day = day
+        s.today = 0
+        s.hits.clear()
+        s.recent.clear()
+    }
+}
+
+priv fn hit(mut s: Score, key: str) {
+    for h in mut s.hits {
+        if h.key == key { h.count += 1; return }
+    }
+    if s.hits.len() < 512 { s.hits.push(Hit { key: key.clone(), count: 1 }) }
+}
+
+priv fn score_event(mut s: Score, d: Decision) {
+    if !d.blocked && d.rule != "safesearch" { return }
+    let key = if d.rule.starts_with("own-") { "own" }
+        else if d.rule == "cut" { "cut" }
+        else if d.rule.contains("vpn") || d.rule.starts_with("x4b") || d.rule == "hagezi-bypass" { "vpn" }
+        else if d.rule == "encrypted-dns" || d.rule == "doh" || d.rule == "canary" { "dns" }
+        else if d.rule.contains("nsfw") || d.rule.starts_with("stevenblack") || d.rule == "bon-appetit" { "adult" }
+        else if d.rule == "safesearch" || d.rule == "quic" || d.rule == "strict" || d.rule == "ech" { d.rule.clone() }
+        else { "other" }
+    hit(mut s, key)
+    if !d.blocked { return }
+    s.today += 1
+    s.high = std.num.max(s.high, s.today)
+    if s.recent.len() >= 12 { let _ = s.recent.remove(0) ?? return }
+    s.recent.push(key)
+}
+
+priv fn site_rule(f: Firewall, mac: str, name: str) -> Option<FirewallRule> {
+    for r in f.rules {
+        if r.enabled && r.kind == "site" && (r.mac.is_empty() || r.mac == mac) &&
+            (name == r.value || name.ends_with(".${r.value}")) { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn firewall_name(f: Firewall, mut score: Score, mac: str, name: str, base: Decision) -> Decision {
+    if name.is_empty() { return base.clone() }
+    if site_rule(f, mac, name) is .Some(r) {
+        hit(mut score, "own-${r.id}")
+        if !r.allow { return Decision { blocked: true, rule: "own-${r.id}" } }
+        if name != "use-application-dns.net" {
+            let target = safe_search(name)
+            return Decision { rule: if target.is_empty() { "allow" } else { "safesearch" }, target, explicitly_allowed: true }
+        }
+    }
+    base.clone()
+}
+
+priv fn inspect_sites(f: Firewall, mac: str) -> bool {
+    for r in f.rules {
+        if r.enabled && r.kind == "site" && (r.mac.is_empty() || r.mac == mac) { return true }
+    }
+    false
+}
+
+priv fn firewall_action(f: Firewall, mut score: Score, mac: str, p: Packet, device: DevicePolicy, route: str, lists: Lists) -> Action {
+    if p.key.port == 9090 { return .Stop("control") }
+    if f.cut.contains(mac) { return .Stop("cut") }
+    let base = route_classify(p, device, route, lists)
+    if base is .Pass && (p.proto == 6 || p.proto == 17) && inspect_sites(f, mac) {
+        if p.key.port == 53 { base = .Dns }
+        if p.key.port == 443 { base = if p.proto == 6 { .Tls } else { .Stop("quic") } }
+    }
+    if wg_dhcp(p) || (p.key.dst == GATEWAY_IP && p.key.port == 53) || base is .Portal { return base }
+    for r in f.rules {
+        if !r.enabled || (!r.mac.is_empty() && r.mac != mac) { continue }
+        let matches = match r.kind {
+            "protocol" => (r.value == "TCP" && p.proto == 6) || (r.value == "UDP" && p.proto == 17)
+            "port" => (std.num.parse_u64(r.value) ?? 0) == p.key.port.to_u64()
+            "ip" => {
+                if policy_network(r.value) is .Some(net) && (try std.sys.IpAddr.parse(p.key.dst)) is .Ok(addr) {
+                    net.contains(addr)
+                } else { false }
+            }
+            _ => false
+        }
+        if !matches { continue }
+        hit(mut score, "own-${r.id}")
+        if !r.allow { return .Stop("own-${r.id}") }
+        if base is .Stop(reason) {
+            if reason == "strict" || reason == "vpn-port" || reason == "vpn-protocol" || reason == "encrypted-dns" ||
+                reason == "doh" || reason.starts_with("x4b") {
+                if route == "tor" && p.proto == 6 { return .Tor }
+                if route != "tor" && route != "portal" && route != "unresolved" {
+                    if p.key.port == 443 && p.proto == 6 { return .Tls }
+                    return .Pass
+                }
+            }
+        }
+        break
+    }
+    base
+}
+
+// A device-scoped edit must not disconnect other devices. Changing an
+// all-device rule invalidates every cached approval, including proxy state.
+priv fn affected_devices(old: Firewall, next: Firewall) -> Vec<str> {
+    let out: Vec<str> = []
+    for mac in next.cut { if !old.cut.contains(mac) { out.push(mac.clone()) } }
+    for r in old.rules { if r.enabled && !next.rules.contains(r) { out.push(r.mac.clone()) } }
+    for r in next.rules { if r.enabled && !old.rules.contains(r) { out.push(r.mac.clone()) } }
+    out
+}
+
+priv fn revoke_streams(mut streams: Vec<Stream>, changed: Vec<str>, cut: Vec<str>) {
+    streams.retain(|s| !cut.contains(s.mac) && (s.portal || (!changed.contains("") && !changed.contains(s.mac))))
+}
+
+priv fn install_firewall(mut e: Engine, move f: Firewall) needs { Divert } {
+    if e.firewall == f { return }
+    let changed = affected_devices(e.firewall, f)
+    revoke_streams(mut e.streams, changed, f.cut)
+    let all = changed.contains("")
+    for flow in e.tor.flows {
+        if all || changed.contains(flow.mac) { Divert.tor_close(flow.fd) }
+    }
+    e.tor.flows.retain(|flow| !all && !changed.contains(flow.mac))
+    for t in mut e.wg { t.flows.retain(|flow| !all && !changed.contains(flow.mac)) }
+    e.score.hits.retain(|h| !h.key.starts_with("own-") || current_hit(f, h.key))
+    e.firewall = f
+}
+
+priv fn current_hit(f: Firewall, key: str) -> bool {
+    for r in f.rules { if key == "own-${r.id}" { return true } }
+    false
+}
+
+priv fn refresh_firewall(root: str, mut e: Engine, first: bool) needs { Divert, std.sys.Fs } {
+    if first {
+        e.score = read_json("$root/score.json", Score {})
+        if e.score.today > 9007199254740991 || e.score.high > 9007199254740991 { e.score = Score {} }
+        e.score.hits.retain(|h| h.count <= 9007199254740991)
+        if parse_firewall(std.sys.Fs.read_text("$root/firewall-good.json") ?? "") is .Some(saved) {
+            install_firewall(mut e, saved)
+        }
+    }
+    score_day(mut e.score, Divert.local_day())
+    e.score.damaged = true
+    if firewall_at(root) is .Some(f) {
+        install_firewall(mut e, f)
+        e.score.damaged = false
+    }
+    e.score.revision = e.firewall.revision
+}

@@ -185,14 +185,14 @@ priv fn tor_hello(data: [u8], rules: Rules, device: DevicePolicy) -> Option<(str
     }
 }
 
-priv fn tor_filter(root: str, mut stats: Counters, mut f: TorFlow, rules: Rules, device: DevicePolicy) -> bool
+priv fn tor_filter(root: str, mut stats: Counters, fw: Firewall, mut score: Score, mut f: TorFlow, rules: Rules, device: DevicePolicy) -> bool
     needs { Divert, std.sys.Clock, std.sys.Fs } {
     if f.p.key.port == 53 {
         if f.p.proto == 6 && (f.up.len() < 2 || f.up.len() < 2 + read16(f.up, 0).to_u64()) { return !f.fin }
         let start: u64 = if f.p.proto == 6 { 2 } else { 0 }
         let .Some(q) = dns_parse(f.up[start..]) else { return false }
-        let d = decide(rules, device, q.name)
-        record(root, mut stats, f.mac, f.p, "dns", q.name, d)
+        let d = firewall_name(fw, mut score, f.mac, q.name, decide(rules, device, q.name))
+        record(root, mut stats, mut score, f.mac, f.p, "dns", q.name, d)
         f.up = []
         if d.blocked { tor_dns(mut f, dns_block(q, d.rule == "canary")); return true }
         if q.kind != 1 { tor_dns(mut f, dns_empty(q)); return true }
@@ -200,9 +200,10 @@ priv fn tor_filter(root: str, mut stats: Counters, mut f: TorFlow, rules: Rules,
         f.query = .Some(q)
         return tor_begin(mut f, name)
     }
-    if f.p.key.port == 443 && device.mode != "off" {
+    if f.p.key.port == 443 && (device.mode != "off" || inspect_sites(fw, f.mac)) {
         let .Some((name, d)) = tor_hello(f.up, rules, device) else { return !f.fin && f.up.len() < 65535 }
-        record(root, mut stats, f.mac, f.p, "sni", name, d)
+        d = firewall_name(fw, mut score, f.mac, name, d)
+        record(root, mut stats, mut score, f.mac, f.p, "sni", name, d)
         if d.blocked { return false }
     }
     tor_begin(mut f, "")
@@ -271,7 +272,7 @@ priv fn tor_input(root: str, mut e: Engine, rules: Rules, device: DevicePolicy, 
             if (size > 0 || closing) && !tor_send(f, 16, advance(f.base, f.sent), []) { return false }
         }
     }
-    if (udp || f.established) && f.stage == 0 && !tor_filter(root, mut e.counters, mut f, rules, device) {
+    if (udp || f.established) && f.stage == 0 && !tor_filter(root, mut e.counters, e.firewall, mut e.score, mut f, rules, device) {
         Divert.tor_close(f.fd)
         return reject(wire, p)
     }

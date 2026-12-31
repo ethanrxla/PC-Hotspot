@@ -4,7 +4,7 @@ priv struct Browser { surface: ui.web.Surface<Msg>, state: State }
 
 @export("open_surface")
 pub fn open_surface(w: f32, h: f32, reduced: u32) -> u64 {
-    let b = Browser { surface: ui.web.Surface.open_with_capacity<Msg>(4096, w, h, reduced != 0), state: State { glass: true, reduced: reduced != 0 } }
+    let b = Browser { surface: ui.web.Surface.open_with_capacity<Msg>(4096, w, h, reduced != 0), state: State { glass: true, compact: w < 880.0, reduced: reduced != 0 } }
     std.hot.try_box_new(move b).ok() ?? 0
 }
 
@@ -14,6 +14,7 @@ pub fn close_surface(id: u64) { let _ = std.hot.try_box_drop<Browser>(id) }
 @export("step_surface")
 pub fn step_surface(id: u64, ns: u64, kind: u32, mods: u32, x: i32, y: i32, mut out: [u32]) -> u32 {
     let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
+    if kind == ui.engine.EV_RESIZE { b.state.compact = x < 880 * 16 }
     let used = bar_event(mut b, ns, kind, mods, x.to_f32() / 16.0, y.to_f32() / 16.0) ||
         camera_event(mut b, kind, mods, x.to_f32() / 16.0, y.to_f32() / 16.0)
     let header = if used { b.surface.step_with(mut b.state, ns, ui.engine.EV_TICK, 0, 0, 0, draw, on) } else { b.surface.step_with(mut b.state, ns, kind, mods, x, y, draw, on) }
@@ -167,11 +168,20 @@ pub fn dashboard_uniforms(id: u64, ns: u64, mut out: [f32]) -> u32 {
     let .Some(b) = std.hot.try_box_take<Browser>(id) else { return 0 }
     let (t, heat) = uniforms(b.state, ns)
     let motion = !b.state.reduced
+    let animate = false
+    if b.state.page == "Firewall" && !b.state.wall.batch.is_empty() {
+        if b.state.wall.start == 0 { b.state.wall.start = ns }
+        let elapsed = (ns - std.num.min(ns, b.state.wall.start)) / 1000000
+        let frame = if !motion { 0 } else if b.state.demo { elapsed % 2300 } else { std.num.min(elapsed, 2000) }
+        animate = frame / 32 != b.state.wall.frame / 32
+        b.state.wall.frame = frame
+    }
     let _ = std.hot.try_box_put(id, move b)
     if out.len() < 3 { return 0 }
     out[0] = t
     out[1] = heat
     out[2] = if motion { 1.0 } else { 0.0 }
+    if out.len() >= 4 { out[3] = if animate { 1.0 } else { 0.0 }; return 4 }
     3
 }
 
@@ -182,6 +192,7 @@ pub fn dashboard_chart(id: u64, w: f32, h: f32, mut out: [f32]) -> u32 {
     let mesh = match b.state.page {
         "Traffic" => chart_mesh(series(b.state.data.traffic), w, h)
         "Spectrum" => spectrum_mesh(b.state.spectrum, b.state.camera, w, h)
+        "Firewall" => defense_mesh(b.state.wall.batch, b.state.wall.frame, w, h)
         _ => []
     }
     let _ = std.hot.try_box_put(id, move b)
@@ -289,6 +300,6 @@ pub fn read_surface_surfaces(id: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
 @export("dashboard_idle")
 pub fn dashboard_idle(id: u64) {
     let .Some(b) = std.hot.try_box_take<Browser>(id) else { return }
-    if !b.state.polling { poll_dashboard(mut b.state) }
+    if !b.state.polling && b.state.queue.is_empty() && b.state.sent.is_empty() { poll_dashboard(mut b.state); wall_poll(mut b.state) }
     let _ = std.hot.try_box_put(id, move b)
 }

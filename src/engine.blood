@@ -1,6 +1,8 @@
 namespace hotspot
 
 priv struct Engine {
+    firewall: Firewall = empty_firewall()
+    score: Score = Score {}
     tickets: Vec<Ticket> = []
     tor: Tor = Tor {}
     alternate: bool = false
@@ -70,8 +72,9 @@ priv fn identity(clients: Vec<Client>, ip: str) -> str {
     mac
 }
 
-priv fn record(root: str, mut stats: Counters, mac: str, p: Packet, kind: str, name: str, d: Decision)
+priv fn record(root: str, mut stats: Counters, mut score: Score, mac: str, p: Packet, kind: str, name: str, d: Decision)
     needs { std.sys.Clock, std.sys.Fs } {
+    score_event(mut score, d)
     if d.blocked { stats.blocked += 1 }
     if kind == "dns" {
         stats.dns += 1
@@ -88,9 +91,9 @@ priv fn answer_dns(root: str, mut e: Engine, rules: Rules, device: DevicePolicy,
     p: Packet, wire: [u8], query: [u8], ack: u32, index: u32, jobs: std.sync.Channel<DnsJob>) -> bool
     needs { Divert, std.sys.Clock, std.sys.Fs } {
     let .Some(q) = dns_parse(query) else { return reject(wire, p) }
-    let d = decide(rules, device, q.name)
-    if !d.blocked && (q.kind == 64 || q.kind == 65) { d.rule = "strip-https-svcb" }
-    record(root, mut e.counters, mac, p, "dns", q.name, d)
+    let d = firewall_name(e.firewall, mut e.score, mac, q.name, decide(rules, device, q.name))
+    if !d.blocked && d.rule != "safesearch" && (q.kind == 64 || q.kind == 65) { d.rule = "strip-https-svcb" }
+    record(root, mut e.counters, mut e.score, mac, p, "dns", q.name, d)
     let route = wg_device_route(e, mac, p)
     let tunnel = route.starts_with("wg:")
     let typed = q.kind == 64 || q.kind == 65
@@ -159,7 +162,7 @@ priv fn answer_portal(root: str, mut e: Engine, mac: str, route: str, p: Packet,
         if !save_choice(root, mut e, mac, out.choice) {
             return send_and_close(wire, p, ack, http_response("503 Service Unavailable", "", page_wait()))
         }
-        record(root, mut e.counters, mac, p, "portal", out.choice, Decision { rule: "route" })
+        record(root, mut e.counters, mut e.score, mac, p, "portal", out.choice, Decision { rule: "route" })
     }
     send_and_close(wire, p, ack, out.response)
 }
@@ -186,20 +189,23 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
         std.sys.Stdio.eprintln("dhcp added the missing DNS server")
         return Divert.send(mut fixed, 2) != 0
     }
-    let pong = echo_reply(wire, p)
-    if !pong.is_empty() { return inject_reply(move pong) }
     if layer == 1 { e.counters.forwarded += 1 }
     let mac = identity(e.clients, p.key.src)
+    // Keep the local gateway ping independent of route selection.
+    if !e.firewall.cut.contains(mac) {
+        let pong = echo_reply(wire, p)
+        if !pong.is_empty() { return inject_reply(move pong) }
+    }
     count_upload(mut e.traffic, mac, wire.len())
     let device = profile_for(e.profiles, mac)
     let route = wg_device_route(e, mac, p)
     let tunnel = wg_steer(route, p, lists)
     let portal = false
-    match route_classify(p, device, route, lists) {
+    match firewall_action(e.firewall, mut e.score, mac, p, device, route, lists) {
         .Pass => return wg_forward(mut e.wg, route, tunnel, mac, mut wire, seconds())
         .Stop(rule) => {
             // A device on the sign-in page retries constantly: don't flood the request log.
-            if rule != "portal" { record(root, mut e.counters, mac, p, "transport", p.key.dst, Decision { rule: rule.clone(), blocked: true }) }
+            if rule != "portal" { record(root, mut e.counters, mut e.score, mac, p, "transport", p.key.dst, Decision { rule: rule.clone(), blocked: true }) }
             // The HTTPS inspection path requires TCP. Signal locally so clients
             // can try it without waiting through repeated QUIC timeouts.
             if rule == "quic" && !mac.is_empty() && e.quic_errors < 8 {
@@ -259,7 +265,7 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
         .Pass => { if !wg_forward(mut e.wg, route, tunnel, mac, mut wire, now) { return false } }
         .Hold => ()
         .Reject => {
-            if !dns { record(root, mut e.counters, mac, p, "sni", "", Decision { blocked: true, rule: "invalid-hello" }) }
+            if !dns { record(root, mut e.counters, mut e.score, mac, p, "sni", "", Decision { blocked: true, rule: "invalid-hello" }) }
             return reject(wire, p)
         }
         .Answer(bytes) => { if !inject_reply(move bytes) { return false } }
@@ -268,8 +274,8 @@ priv fn dispatch(root: str, mut e: Engine, lists: Lists, mut wire: [u8], layer: 
             return answer_dns(root, mut e, lists.rules, device, mac, p, wire, bytes, s.next, index, jobs)
         }
         .Release(hello) => {
-            let d = hello_policy(lists.rules, device, hello)
-            record(root, mut e.counters, mac, p, "sni", hello.name, d)
+            let d = firewall_name(e.firewall, mut e.score, mac, hello.name, hello_policy(lists.rules, device, hello))
+            record(root, mut e.counters, mut e.score, mac, p, "sni", hello.name, d)
             if d.blocked { return reject(wire, p) }
             for part in mut s.held {
                 if !wg_forward(mut e.wg, route, tunnel, mac, mut part, now) { return false }
