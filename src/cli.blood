@@ -1,7 +1,7 @@
 namespace hotspot
 
 priv fn run_api(listener: std.os.Fd, root: str, secret: str, win: str) -> bool
-    needs { Protection, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    needs { Analyst, Protection, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     scope {
         let stop = std.tasks.scope_token()
         provide { Control(root, secret, win) } {

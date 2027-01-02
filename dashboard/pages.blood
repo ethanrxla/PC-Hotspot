@@ -296,17 +296,19 @@ priv fn requests_page(s: State, mut v: ui.View<Msg>) {
         }
         if e.blocked { blocked += 1 }
     }
+    if s.compact {
+        v.row("local", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "analyze", "Analyze locally", 1, .Page("Analyze"))
+            button(mut v, "back", "Overview", 0, .Page("Overview"))
+        }
+    }
     v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
         page_head(mut v, "Network Requests", "DNS queries and HTTPS server names from hotspot clients, with filter decisions")
         dot(mut v, "dot", if s.paused { GOLD } else if s.online { SAFE } else { BLOOD })
         txt(mut v, "live", if s.paused { "paused" } else if s.online { "live" } else { "error" }, 13.0, ui.FACE_REGULAR, MUTED)
         button(mut v, "pause", if s.paused { "\u{25B6}  Resume" } else { "\u{2016}  Pause" }, 0, .Pause)
         button(mut v, "clear", "Clear", 0, .Clear)
-        // Claude analysis is Phase 2: shown, not wired.
-        let ph = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BTN, 0.5)), border_w: 1.0, border: .Some(ui.Color.from_rgb(EDGE, 0.7)), radius: 8.0 })
-        v.row("analyze", ui.Box { w: .Hug, style: ph, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
-            txt(mut v, "t", "Analyze with Claude \u{00B7} Phase 2", 13.0, ui.FACE_MEDIUM, 0x9a7d81)
-        }
+        if !s.compact { button(mut v, "analyze", "Analyze locally", 1, .Page("Analyze")) }
     }
     v.row("tiles", ui.Box { gap: 16.0 }) { mut v =>
         tile(mut v, s.glass, "total", Tile { label: "TOTAL EVENTS", value: "$total", color: INK })

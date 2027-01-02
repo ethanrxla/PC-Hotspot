@@ -1,0 +1,92 @@
+namespace dashboard
+
+@derive(std.Json)
+priv struct Analysis { running: bool = false, calls: Vec<str> = [], answer: str = "", site: str = "" }
+
+priv const ASK_BLOCKS: str = "Why were requests blocked?"
+priv const ASK_DEVICES: str = "How many devices are connected?"
+
+priv fn start_analysis(mut s: State) {
+    if s.analysis.running { return }
+    let q = s.question.trim()
+    if q.is_empty() || q.len() > 320 { s.notice = "Enter a question up to 320 bytes."; return }
+    s.notice = ""
+    if s.demo {
+        s.analysis = if q == ASK_DEVICES {
+            Analysis { calls: ["devices  count=3"], answer: "Three devices are connected." }
+        } else if q == ASK_BLOCKS {
+            Analysis { calls: ["blocks  count=2 in latest 12"], answer: "Both requests matched a blocked site rule." }
+        } else { Analysis { answer: "Demo only. Try a suggested question." } }
+        return
+    }
+    s.analysis = Analysis { running: true }
+    send(mut s, "POST", "analysis", std.json.encode(q))
+}
+
+// Outline text is single-line. Break long words too, always on UTF-8 boundaries.
+priv fn analysis_lines(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start < text.len() && out.len() < 64 {
+        let end = std.num.min(start + width, text.len())
+        while end < text.len() && (text.byte(end) & 192) == 128 { end += 1 }
+        let space = end
+        for i in start..end {
+            if text.byte(i) == '\n' { end = i; space = i; break }
+            if text.byte(i) == ' ' { space = i }
+        }
+        if end < text.len() && space > start { end = space }
+        out.push(text[start..end].clone())
+        start = end
+        if start < text.len() && (text.byte(start) == ' ' || text.byte(start) == '\n') { start += 1 }
+    }
+    out
+}
+
+priv fn analyze_page(s: State, mut v: ui.View<Msg>) {
+    let cs = card_style(mut v, s.glass)
+    let width: u64 = if s.compact { 30 } else if v.vp().w < 1150.0 { 55 } else { 88 }
+    v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        txt(mut v, "title", "Analyze locally", if s.compact { 20.0 } else { 26.0 }, ui.FACE_BOLD, INK)
+        v.space()
+        button(mut v, "back", "Requests", 0, .Page("Requests"))
+    }
+    v.col("ask", ui.Box { style: cs, pad: ui.Insets.xy(16.0, 16.0), gap: 12.0 }) { mut v =>
+        txt(mut v, "model", "qwen2.5-coder:3b  ·  Runs on this PC", 13.0, ui.FACE_MEDIUM, SAFE)
+        if s.demo { badge(mut v, "demo", "DEMO  /  SAMPLE ANSWERS", GOLD) }
+        let fs = field_style(mut v, s.glass)
+        v.field("question", "Ask about this hotspot", s.question, ui.FieldSpec { style: fs }, |move x| .Question(move x))
+        if s.analysis.running {
+            v.row("working", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                button(mut v, "stop", "Stop", 1, .StopAnalysis)
+                txt(mut v, "busy", "Analyzing locally...", 13.0, ui.FACE_MEDIUM, GOLD)
+            }
+        } else {
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                button(mut v, "ask", "Ask", 1, .Ask)
+                button(mut v, "blocks", "Why blocked?", 3, .Question(ASK_BLOCKS))
+                button(mut v, "clients", "Devices", 3, .Question(ASK_DEVICES))
+            }
+        }
+    }
+    if !s.analysis.calls.is_empty() {
+        v.col("calls", ui.Box { gap: 8.0 }) { mut v =>
+            caps(mut v, "title", "READ-ONLY TOOL CALLS")
+            for i in 0..s.analysis.calls.len() {
+                let rows = analysis_lines(s.analysis.calls[i], width)
+                lines(mut v, "call$i", rows, 13.0, MUTED)
+            }
+        }
+    }
+    if !s.analysis.answer.is_empty() {
+        v.col("answer", ui.Box { style: cs, gap: 10.0, pad: ui.Insets.xy(16.0, 16.0) }) { mut v =>
+            caps(mut v, "title", "LOCAL ANSWER")
+            let rows = analysis_lines(s.analysis.answer, width)
+            lines(mut v, "body", rows, 14.0, INK)
+            if !s.analysis.site.is_empty() && !s.analysis.running && !s.analysis.calls.is_empty() {
+                button(mut v, "draft", "Draft site block in Firewall", 0, .DraftBlock)
+            }
+            txt(mut v, "note", "Check facts before acting.", 12.5, ui.FACE_REGULAR, MUTED)
+        }
+    }
+}
