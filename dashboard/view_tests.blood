@@ -248,3 +248,31 @@ test "firewall demo edits remain local and narrow view renders" {
     wall_change(mut s, "delete", 1)
     assert s.wall.config.rules.len() == 2
 }
+
+test "local analysis demo, plain text, Stop and draft never send a firewall write" {
+    let s = State {}
+    boot(mut s, "?demo&page=analyze")
+    assert s.page == "Analyze"
+    let cmds = on(mut s, .Question(ASK_BLOCKS), ui.Cmds.new<Msg>())
+    cmds = on(mut s, .Ask, move cmds)
+    assert s.queue.is_empty() && s.analysis.calls.len() == 1
+    s.compact = true
+    let scene = ui.Scene.open<Msg>(4096, 390.0, 844.0)
+    render(mut scene, s)
+    s.demo = false
+    cmds = on(mut s, .Ask, move cmds)
+    cmds = on(mut s, .Ask, move cmds)
+    assert s.queue.len() == 1 && s.queue[0].path == "analysis"
+    let .Some(r) = take(mut s) else { assert false; return }
+    receive(mut s, r.id, 202, std.json.encode(Analysis { running: true }))
+    cmds = on(mut s, .StopAnalysis, move cmds)
+    let .Some(stop) = take(mut s) else { assert false; return }
+    assert stop.path == "analysis/stop"
+    receive(mut s, stop.id, 200, std.json.encode(Analysis { answer: "<script>change()</script>", site: "alpha.test" }))
+    render(mut scene, s)
+    assert s.queue.is_empty()
+    let _ = on(mut s, .DraftBlock, move cmds)
+    assert s.page == "Firewall" && s.wall.value == "alpha.test" && !s.wall.allow
+    for req in s.queue { assert req.method == "GET" }
+    assert analysis_lines("a\nb", 30).len() == 2
+}

@@ -144,7 +144,7 @@ test "site rules still inspect names when built-in protections are off" {
 }
 
 test "firewall HTTP routes require admin and reject stale or damaged writes" {
-    provide { std.sys.Host, Protection } {
+    provide { std.sys.Host, Analyst, Protection } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             provide { Control(".", "fixture", "") } {
                 let host = "Host: 127.0.0.1:9090"

@@ -110,6 +110,8 @@ priv struct State {
     bar: Bar = Bar {}
     wall: Wall = Wall {}
     compact: bool = false
+    analysis: Analysis = Analysis {}
+    question: str = ""
     spectrum: Spectrum = Spectrum {}
     camera: Camera = Camera {}
 }
@@ -118,6 +120,7 @@ priv enum Msg {
     AnimateWall,
     WallKind(str), WallValue(str), WallAllow, WallNext, WallChange(str, u64),
     Page(str), Token(str), ShowToken, Login, Restart, Refresh,
+    Question(str), Ask, StopAnalysis, DraftBlock,
     Edit(str), Alias(str, str), Route(str, str), Apply(str), Mode(str, str), BlockVpn(str, bool), Domain(str), Allow, Deny,
     Kind(str), Result(str), Client(str), Search(str), Pause, Clear, Block(str, str), Unblock(str, str),
     Ssid(str), Password(str), ShowPassword, Wifi, Url(str), AddList, UpdateLists,
@@ -214,6 +217,20 @@ priv fn set_draft(mut s: State, move d: Draft) {
 priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let tick = msg is .Tick
     match move msg {
+        .Question(value) => s.question = value
+        .Ask => start_analysis(mut s)
+        .DraftBlock => {
+            s.wall.kind = "site"
+            s.wall.value = s.analysis.site.clone()
+            s.wall.mac = ""
+            s.wall.allow = false
+            s.page = "Firewall"
+            s.notice = "Draft only. Check the site and device, then click Add."
+            wall_poll(mut s)
+        }
+        .StopAnalysis => {
+            if !s.demo { send(mut s, "POST", "analysis/stop", "{}") }
+        }
         .AnimateWall => { s.wall.animating = false; s.wall.frame += 50; if s.demo && s.wall.frame >= 2300 { s.wall.frame = 0 } }
         .WallKind(k) => { s.wall.kind = k; s.wall.value = if s.wall.kind == "protocol" { "TCP" } else { "" } }
         .WallValue(value) => s.wall.value = value
@@ -225,6 +242,7 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
             s.password = ""
             s.notice = ""
             wall_poll(mut s)
+            if s.page == "Analyze" && !s.demo { send(mut s, "GET", "analysis", "") }
             if s.page == "Spectrum" { poll_spectrum(mut s) }
         }
         .Token(value) => s.token = unmask(s.token, value, s.token_shown)
@@ -342,6 +360,7 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
                 let idle = s.queue.is_empty() && s.sent.is_empty()
                 poll_dashboard(mut s)
                 if idle { wall_poll(mut s) }
+                if idle && s.page == "Analyze" && s.online { send(mut s, "GET", "analysis", "") }
                 if s.page == "Spectrum" && idle { poll_spectrum(mut s) }
             }
         }
@@ -410,6 +429,11 @@ priv fn receive(mut s: State, id: u64, status: u32, body: str) {
             s.data = data
             s.online = true
         }
+        "analysis" | "analysis/stop" => {
+            if ok && (try std.json.decode<Analysis>(body)) is .Ok(data) {
+                s.analysis = data
+            } else { s.notice = std.json.decode<str>(body) ?? "Local analysis unavailable" }
+        }
         "firewall" => wall_receive(mut s, ok, body)
         "spectrum" => {
             if ok && (try std.json.decode<Spectrum>(body)) is .Ok(data) { s.spectrum = data }
@@ -461,6 +485,7 @@ priv fn boot(mut s: State, query: str) {
                 "traffic" => "Traffic"
                 "spectrum" => "Spectrum"
                 "firewall" => "Firewall"
+                "analyze" => "Analyze"
                 "requests" => "Requests"
                 "network" => "Network"
                 "settings" => "Routing"

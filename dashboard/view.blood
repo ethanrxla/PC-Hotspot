@@ -238,7 +238,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         return
     }
     v.row("root", ui.Box { h: .Fill, style: bg }) { mut v =>
-        if s.page != "Firewall" || !s.compact { sidebar(s, mut v) }
+        if !s.compact || (s.page != "Firewall" && s.page != "Analyze" && s.page != "Requests") { sidebar(s, mut v) }
         v.scroll("content", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets { left: 32.0, top: 28.0, right: 32.0, bottom: 40.0 } }) { mut v =>
             let d = s.data
             if !s.online && !s.demo { txt(mut v, "offline", "Disconnected from the engine. Showing the last known state.", 14.0, ui.FACE_MEDIUM, BLOOD) }
@@ -251,6 +251,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 "Traffic" => traffic_page(s, mut v)
                 "Spectrum" => spectrum_page(s, mut v)
                 "Firewall" => firewall_page(s, mut v)
+                "Analyze" => analyze_page(s, mut v)
                 "Requests" => requests_page(s, mut v)
                 "Network" => network_page(s, mut v)
                 "Routing" => routing_page(s, mut v)
