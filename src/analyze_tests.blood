@@ -11,6 +11,12 @@ test "local analysis validates model metadata, exact domain and closed tool voca
     m.remote_host = ""
     m.remote_model = "cloud"
     assert !local_model(std.json.encode(m))
+    m.remote_model = ""
+    m.cloud = true
+    assert !local_model(std.json.encode(m))
+    m.cloud = false
+    m.modelfile = "FROM https://example.org/blobs/$WEIGHTS"
+    assert !local_model(std.json.encode(m))
     assert !local_model("{")
     assert !valid_call(ToolCall { tool: "shell", site: "" })
     assert !valid_call(ToolCall { tool: "traffic", site: "alpha.test" })

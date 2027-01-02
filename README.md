@@ -4,6 +4,14 @@ PC-Hotspot monitors devices connected to Windows Mobile Hotspot. Tell users befo
 
 See [hotspot connectivity and filtering](docs/filtering.md) for device checks, domain sources and tunnel behavior.
 
+## Analyze locally
+
+Open **Requests → Analyze locally**. Enter a question or choose a suggestion and press **Ask**. The page shows the read-only calls and the answer. Stop cancels the current job. Treat answers as suggestions and check the results before acting. If your question includes a domain, you can copy it into the Firewall form as a draft block. Check the scope and click **Add rule** to save it.
+
+The engine requires Ollama on this PC at `127.0.0.1:11434` with the local `qwen2.5-coder:3b` Q4_K_M weights pinned in `src/analyze.blood`. Missing or different weights, remote models, redirects and unavailable memory counters cause a refusal. The engine never installs a model. It checks for at least 8 GiB of available RAM and 6 GiB of free NVIDIA GPU memory on device 0 before loading, reserving 4 GiB for the model. Each job has 45 seconds, three tool calls, a 4096-token context and 160 generated tokens per turn. The model stays warm for about a minute.
+
+Request counts cover the dashboard sample of up to 200 recent events. The two search tools can filter by exact site, and one includes only blocks. Device names, rule details, request examples and nearby frequencies are bounded samples. Traffic totals come from the hotspot adapter. Questions and answers stay in engine memory and the latest result is shared with authenticated admins. Use `?demo&page=analyze` for sample answers without Ollama.
+
 ## Build
 
 Use 64-bit Windows 11, a Mobile Hotspot capable Wi-Fi adapter, Ethernet uplink, Direct3D 12, Blood 0.0.26, LLVM with lld-link and wasm-ld, MSVC Build Tools and Windows SDK. Blood for Windows is experimental. The dashboard's `ui` and `ui.web` packages come from the fork [ethanrxla/blood](https://github.com/ethanrxla/blood) (branch `ui/text-selection`, [PR](https://github.com/ethanrxla/blood/pull/1)), which adds text selection and copy to Blood's UI on top of 0.0.26. `dashboard/package.blood` pins them with `.Git { url, rev, path }` and `package.lock` records the commit. The browser host JS (`build/web/*.js`) must come from a checkout of that same commit. Run from the project root in PowerShell.
@@ -101,4 +109,4 @@ New clients use filtered mode. Per-device allows take priority over denies. Stri
 
 Only clients on this PC hotspot are covered. Keep the Xfinity Wi-Fi password private. No packet flag identifies adult content. Disguised VPNs over 443, cellular data and content on allowed sites can bypass these controls. Use Screen Time, Family Link or Microsoft Family on devices too.
 
-See [verification and benchmark procedure](notes/engine-verification.md). Full-list throughput and RSS are pending verification. Python performance was not compared. [Last Python version](https://github.com/ethanrxla/PC-Hotspot/commit/c2be861). Phase 2 covers the Discord bot and AI traffic analysis.
+See [verification and benchmark procedure](notes/engine-verification.md). Full-list throughput and RSS are pending verification. Python performance was not compared. [Last Python version](https://github.com/ethanrxla/PC-Hotspot/commit/c2be861).

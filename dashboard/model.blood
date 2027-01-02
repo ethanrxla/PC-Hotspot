@@ -432,7 +432,10 @@ priv fn receive(mut s: State, id: u64, status: u32, body: str) {
         "analysis" | "analysis/stop" => {
             if ok && (try std.json.decode<Analysis>(body)) is .Ok(data) {
                 s.analysis = data
-            } else { s.notice = std.json.decode<str>(body) ?? "Local analysis unavailable" }
+            } else {
+                s.analysis.running = false
+                s.notice = std.json.decode<str>(body) ?? "Local analysis unavailable"
+            }
         }
         "firewall" => wall_receive(mut s, ok, body)
         "spectrum" => {

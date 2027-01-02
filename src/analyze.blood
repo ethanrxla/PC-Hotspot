@@ -14,7 +14,7 @@ priv struct Analysis { running: bool = false, calls: Vec<str> = [], answer: str 
 @derive(std.Json)
 priv struct ModelDetails { format: str, family: str, parameter_size: str, quantization_level: str }
 @derive(std.Json)
-priv struct ModelInfo { details: ModelDetails, modelfile: str, remote_host: str = "", remote_model: str = "" }
+priv struct ModelInfo { details: ModelDetails, modelfile: str, remote_host: str = "", remote_model: str = "", cloud: bool = false, remote: bool = false }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ToolCall { tool: str, site: str }
@@ -32,10 +32,15 @@ priv const ANSWER_PROMPT: str = "Answer briefly in plain text using only the sup
 
 priv fn local_model(raw: str) -> bool {
     let m = std.json.decode<ModelInfo>(raw) ?? return false
-    if !m.remote_host.is_empty() || !m.remote_model.is_empty() || raw.contains("\"cloud\"") || raw.contains("\"remote\"") { return false }
+    if !m.remote_host.is_empty() || !m.remote_model.is_empty() || m.cloud || m.remote { return false }
     let d = m.details
-    d.format == "gguf" && d.family == "qwen2" && d.parameter_size == "3.1B" &&
-        d.quantization_level == "Q4_K_M" && m.modelfile.contains("$WEIGHTS\n")
+    if d.format != "gguf" || d.family != "qwen2" || d.parameter_size != "3.1B" || d.quantization_level != "Q4_K_M" { return false }
+    for line in m.modelfile.split("\n") {
+        if line.starts_with("FROM ") {
+            return line.ends_with(WEIGHTS) && line.contains("blobs") && !line.contains("://")
+        }
+    }
+    false
 }
 
 priv fn analysis_status() -> Analysis needs { Analyst } {
@@ -145,7 +150,7 @@ priv fn chat_body(question: str, data: str) -> str {
     "{${format}\"model\":\"$MODEL\",\"stream\":false,\"keep_alive\":\"1m\",\"options\":{\"num_ctx\":4096,\"num_predict\":160,\"temperature\":0},\"messages\":[{\"role\":\"system\",\"content\":${std.json.encode(prompt)}},{\"role\":\"user\",\"content\":${std.json.encode(input)}}]}"
 }
 
-priv fn exchange(body: str, chat: i32) -> str needs { Analyst, std.tasks.Tasks, std.sys.Clock } {
+priv fn exchange(body: str, chat: i32) -> str needs { Analyst, std.tasks.Tasks } {
     if Analyst.state(0) != 0 || Analyst.post(body, chat) != 1 { return "" }
     let buf = Vec.filled<u8>(131072, 0)
     while Analyst.state(0) == 0 {
